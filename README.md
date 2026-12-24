@@ -150,6 +150,12 @@ push.
 | `analysis.py` | Delays, accuracy, weather comparison and status |
 | `live.py`, `dashboard.py`, `web/` | Bus positions and the web page |
 
+## Licence
+
+The code is under the [Apache License 2.0](LICENSE). You can use, change and share it, as long as
+you keep the licence and [NOTICE](NOTICE), and say what you changed. Leaflet, and the bus, weather
+and map data, have their own terms.
+
 ## Credits
 
 Bus data from Transport for West Midlands. Weather from [Open-Meteo](https://open-meteo.com/)
