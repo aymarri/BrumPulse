@@ -44,7 +44,7 @@ def state(delay):
 def buses(db, route, now):
     feed_ts = analysis._latest_feed(db, route)
     result = {"now": int(now), "feed_ts": feed_ts or None,
-              "stale": now - feed_ts > STALE_SECONDS, "buses": []}
+              "stale": now - feed_ts > STALE_SECONDS, "buses": [], "next": None}
     if result["stale"]:
         return result  # positions worked out from old times would be fiction
     since = (datetime.fromtimestamp(now, LONDON).date() - timedelta(days=2)).isoformat()
@@ -79,6 +79,11 @@ def buses(db, route, now):
             "next_stop": schedule[after][2] or "", "next_ts": times[after],
             "delay": delay, "state": state(delay)})
     result["buses"].sort(key=lambda bus: -bus["delay"])
+    if not result["buses"]:
+        coming = db.execute("SELECT start_ts, headsign FROM timetabled WHERE route = ? "
+                            "AND start_ts > ? ORDER BY start_ts LIMIT 1", (route, now)).fetchone()
+        if coming:
+            result["next"] = {"ts": coming[0], "towards": coming[1]}
     return result
 
 

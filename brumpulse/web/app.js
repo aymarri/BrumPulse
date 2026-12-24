@@ -50,7 +50,15 @@ L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
 }).addTo(map);
 const markers = new Map();
-let routeDrawn = false;
+let routeDrawn = false, routeBounds = null;
+
+const wholeRoute = L.control({ position: "topleft" });
+wholeRoute.onAdd = () => {
+  const button = el("button", { type: "button", className: "whole-route", textContent: "Whole route",
+    onclick: () => map.fitBounds(routeBounds, { padding: [20, 20] }) });
+  L.DomEvent.disableClickPropagation(button);
+  return button;
+};
 
 async function drawRoute() {
   const { stops, lines } = await getJson("/api/route");
@@ -62,7 +70,9 @@ async function drawRoute() {
       { radius: 3, color: colour, weight: 1, fillColor: "#fff", fillOpacity: 1 })
       .bindTooltip(el("span", { textContent: stop.name })).addTo(map);
   }
-  map.fitBounds(stops.map((s) => [s.lat, s.lon]), { padding: [20, 20] });
+  routeBounds = stops.map((s) => [s.lat, s.lon]);
+  map.fitBounds(routeBounds, { padding: [20, 20] });
+  wholeRoute.addTo(map);
   routeDrawn = true;
 }
 
@@ -112,7 +122,9 @@ function showBuses(live) {
   if (focused) document.querySelector(`[data-bus="${CSS.escape(focused)}"]`)?.focus();
   if (!count) {
     $("buses").append(el("li", { className: "empty", textContent: live.stale
-      ? "Start the collector to see buses here." : "No buses on this route are running right now." }));
+      ? "Start the collector to see buses here."
+      : "No live buses on this route right now." + (live.next
+        ? ` The next one is timetabled for ${clock(live.next.ts)}, towards ${live.next.towards}.` : "") }));
   }
   const status = $("freshness");
   status.classList.toggle("problem", live.stale);
@@ -231,7 +243,8 @@ function showSummary(s) {
       ? `stop visits since ${new Date(s.since * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short" })}`
       : "stop visits"),
     tile(s.trips_due ? percent(s.trips_seen / s.trips_due) : "\u2013",
-      `of timetabled trips seen live (${s.trips_seen} of ${s.trips_due})`));
+      s.trips_due ? `of timetabled trips seen live (${s.trips_seen} of ${s.trips_due})`
+        : "Trips seen live: none due yet"));
 
   const hours = [...s.hours].sort((a, b) => serviceHour(a.hour) - serviceHour(b.hour));
   $("hours-details").hidden = !hours.length;

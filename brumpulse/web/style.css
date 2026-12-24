@@ -66,6 +66,9 @@ table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nu
 th, td { padding: 7px 10px 7px 0; border-bottom: 1px solid var(--grid); text-align: right; }
 th { color: var(--muted); font-weight: 500; font-size: 13px; }
 th:first-child, td:first-child { text-align: left; }
+.whole-route { padding: 5px 9px; background: var(--surface); color: var(--ink);
+  border: 1px solid var(--axis); border-radius: 4px; font: 13px system-ui, "Segoe UI", sans-serif;
+  cursor: pointer; }
 /* Map label: the coloured dot repeats what the number says. */
 .bus { display: flex; align-items: center; justify-content: center; gap: 5px;
   background: var(--surface); color: var(--ink); border: 1px solid var(--axis);

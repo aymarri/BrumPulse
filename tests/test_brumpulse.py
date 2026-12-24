@@ -1,4 +1,6 @@
 import json
+import sqlite3
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -8,7 +10,7 @@ import pytest
 from google.transit import gtfs_realtime_pb2
 
 from brumpulse import __main__ as cli
-from brumpulse import analysis, collector, config, dashboard, live, store, timetable, weather
+from brumpulse import analysis, awake, collector, config, dashboard, live, store, timetable, weather
 from brumpulse.api import ApiError, AuthError, Client
 from brumpulse.timetable import LONDON, to_timestamp
 
@@ -337,6 +339,25 @@ def test_every_request_shows_a_line(server, settings, db):
     assert sum("3 trips" in line for line in log) == 4
 
 
+def test_a_busy_database_does_not_stop_collection(server, settings, db, monkeypatch):
+    real, calls, log = store.save_poll, [], []
+
+    def flaky(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise sqlite3.OperationalError("database is locked")
+        return real(*args, **kwargs)
+    monkeypatch.setattr(store, "save_poll", flaky)
+    collector.run(db, Client(settings), settings, log.append, 3, lambda _: None)
+    assert db.execute("SELECT SUM(ok) FROM polls").fetchone()[0] == 2
+    assert any("database is locked" in line for line in log)
+
+
+def test_computer_is_kept_awake_only_while_collecting():
+    with awake.keep_awake() as working:
+        assert working is (sys.platform == "win32")
+
+
 def test_wrong_key_stops_at_once_and_is_never_shown(server, settings, db):
     server.script = ["403"]
     with pytest.raises(AuthError) as caught:
@@ -432,6 +453,13 @@ def test_old_data_shows_no_buses(road):
     assert result["stale"] and result["buses"] == []
 
 
+def test_next_departure_is_shown_when_nothing_is_running(road):
+    start = ts(DAY, NINE)
+    store.save_poll(road, "50", start - 600, collector.Matched(start - 600))
+    result = live.buses(road, "50", start - 600)
+    assert result["buses"] == [] and result["next"] == {"ts": start, "towards": "City"}
+
+
 def test_route_map_has_each_stretch_once(road):
     drawn = live.route_map(road)
     assert {s["name"] for s in drawn["stops"]} == {"Alpha", "Beta", "Gamma"}
@@ -442,7 +470,7 @@ def test_route_map_has_each_stretch_once(road):
 @pytest.fixture
 def page(settings):
     server = dashboard.Server(settings, 0)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     yield f"http://127.0.0.1:{server.server_port}"
     server.shutdown()
     server.server_close()

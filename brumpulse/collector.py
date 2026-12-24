@@ -1,4 +1,5 @@
 """Match the live feed to the timetable, and keep doing it until told to stop."""
+import sqlite3
 import time
 import zipfile
 from dataclasses import dataclass, field
@@ -165,7 +166,8 @@ def run(db, client, config, log=print, max_polls=None, sleep=time.sleep):
         wait = config.poll_seconds
         try:
             result = poll_once(db, client, config, route_ids, schedule)
-        except ApiError as error:
+        except (ApiError, sqlite3.OperationalError) as error:
+            # A locked or full database costs one poll, not the whole run.
             if isinstance(error, AuthError):
                 if polls == 0:
                     raise  # a wrong key at the start needs fixing, not retrying
@@ -189,7 +191,7 @@ def run(db, client, config, log=print, max_polls=None, sleep=time.sleep):
                 refresh_timetable(db, client, config)
                 route_ids, schedule = store.load_schedule(db)
                 log(f"{_clock()} Timetable refreshed.")
-            except (ApiError, timetable.TimetableError) as error:
+            except (ApiError, timetable.TimetableError, sqlite3.OperationalError) as error:
                 timetable_retry_at = now + TIMETABLE_RETRY_SECONDS
                 log(f"{_clock()} Timetable not refreshed: {error}. Trying again in an hour.")
         if max_polls is None or polls < max_polls:

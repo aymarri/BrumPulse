@@ -5,7 +5,7 @@ import webbrowser
 from contextlib import closing
 from pathlib import Path
 
-from . import analysis, collector, config, dashboard, store, timetable, weather
+from . import analysis, awake, collector, config, dashboard, store, timetable, weather
 from .api import ApiError, Client
 
 
@@ -81,8 +81,11 @@ def main(argv=None):
 
         with closing(store.connect(settings.db_path)) as db:
             if args.command == "collect":
-                collector.run(db, Client(settings), settings,
-                              log=lambda text: print(text, flush=True))
+                with awake.keep_awake() as working:
+                    if working:
+                        print("Windows will not go to sleep by itself while this runs.")
+                    collector.run(db, Client(settings), settings,
+                                  log=lambda text: print(text, flush=True))
             elif args.command == "status":
                 print(analysis.status(db, settings, time.time()))
             elif args.command == "accuracy":
