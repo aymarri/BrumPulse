@@ -176,10 +176,10 @@ def run(db, client, config, log=print, max_polls=None, sleep=time.sleep):
             if failing:
                 log(f"{_clock()} Back to normal.")
             failing = False
-            if polls % 20 == 0:
-                log(f"{_clock()} {result.trips} trips, {len(result.rows)} stop estimates"
-                    + (f", {result.unmatched} trips not in timetable"
-                       if result.unmatched else ""))
+            # One line per request: silence looks the same as a freeze.
+            log(f"{_clock()} {result.trips} trips, {len(result.rows)} stop estimates"
+                + (f", {result.unmatched} trips not in timetable"
+                   if result.unmatched else ""))
         polls += 1
 
         now = time.time()

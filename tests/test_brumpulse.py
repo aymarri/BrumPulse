@@ -229,6 +229,12 @@ def test_collector_survives_outages_and_logs_them(server, settings, db):
     assert "3 trips" in " ".join(log)
 
 
+def test_every_request_shows_a_line(server, settings, db):
+    log = []
+    collector.run(db, Client(settings), settings, log.append, 4, lambda _: None)
+    assert sum("3 trips" in line for line in log) == 4
+
+
 def test_wrong_key_stops_at_once_and_is_never_shown(server, settings, db):
     server.script = ["403"]
     with pytest.raises(AuthError) as caught:
