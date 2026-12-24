@@ -1,11 +1,46 @@
 import argparse
 import sys
 import time
+import webbrowser
 from contextlib import closing
 from pathlib import Path
 
-from . import analysis, collector, config, store, timetable
+from . import analysis, collector, config, dashboard, store, timetable, weather
 from .api import ApiError, Client
+
+
+def serve_dashboard(settings, port, open_browser):
+    try:
+        server = dashboard.Server(settings, port)
+    except OSError:
+        print(f"Error: port {port} is already in use. Is the dashboard already open? "
+              f"If not, try: python -m brumpulse dashboard --port {port + 1}", file=sys.stderr)
+        return 1
+    address = f"http://127.0.0.1:{server.server_port}/"
+    print(f"Dashboard: {address}  Only this computer can open it. Press Ctrl+C to stop.",
+          flush=True)
+    if open_browser:
+        webbrowser.open(address)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nDashboard closed. The collector is not affected.")
+    finally:
+        server.server_close()
+    return 0
+
+
+def print_accuracy(rows):
+    if not rows:
+        print(f"Not enough data yet: at least {analysis.MIN_HOUR_SAMPLE} finished forecasts "
+              "are needed. They build up while collect is running.")
+        return
+    print("How far out each was, and how often it was within 2 minutes:")
+    print("Minutes ahead  Forecasts  TfWM forecast    Timetable alone")
+    for r in rows:
+        print(f"{r['horizon']:13d}  {r['n']:9d}"
+              f"  {r['error'] / 60:4.1f} min, {r['within']:4.0%}"
+              f"  {r['timetable_error'] / 60:4.1f} min, {r['timetable_within']:4.0%}")
 
 
 def main(argv=None):
@@ -17,6 +52,11 @@ def main(argv=None):
     commands.add_parser("status", help="show what has been collected")
     chart = commands.add_parser("chart", help="draw delays by hour")
     chart.add_argument("--out", type=Path, default=Path("data/delays.png"))
+    commands.add_parser("accuracy", help="compare TfWM's forecasts with what happened")
+    commands.add_parser("weather", help="fetch the weather for the days collected")
+    page = commands.add_parser("dashboard", help="open the live map and charts")
+    page.add_argument("--port", type=int, default=8050)
+    page.add_argument("--no-browser", action="store_true", help="do not open a browser")
     args = parser.parse_args(argv)
 
     try:
@@ -36,12 +76,20 @@ def main(argv=None):
                 return 1
             return 0
 
+        if args.command == "dashboard":
+            return serve_dashboard(settings, args.port, not args.no_browser)
+
         with closing(store.connect(settings.db_path)) as db:
             if args.command == "collect":
                 collector.run(db, Client(settings), settings,
                               log=lambda text: print(text, flush=True))
             elif args.command == "status":
                 print(analysis.status(db, settings, time.time()))
+            elif args.command == "accuracy":
+                print_accuracy(analysis.accuracy(db, settings.route))
+            elif args.command == "weather":
+                hours = weather.update(db, settings.route, time.time())
+                print(f"Saved {hours} hours of weather. Source: Open-Meteo.com")
             elif args.command == "chart":
                 hours = analysis.chart(db, settings.route, args.out)
                 print("Hour  Visits  Typical delay  On time")
@@ -51,7 +99,8 @@ def main(argv=None):
                 print(f"Chart saved to {args.out.resolve()}")
     except KeyboardInterrupt:
         print("\nStopped. Everything collected so far is saved.")
-    except (config.ConfigError, ApiError, timetable.TimetableError, ValueError) as error:
+    except (config.ConfigError, ApiError, timetable.TimetableError,
+            weather.WeatherError, ValueError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
     return 0

@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BrumPulse</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/vendor/leaflet.css">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1><span class="blind" id="route">--</span> BrumPulse</h1>
+  <p id="freshness" role="status">Loading</p>
+</header>
+
+<main>
+  <section class="live" aria-label="Live buses">
+    <div>
+      <div id="map"></div>
+      <p class="key">
+        <span><i class="dot early"></i>Over 1 min early</span>
+        <span><i class="dot on_time"></i>On time</span>
+        <span><i class="dot late"></i>6 min or more late</span>
+        <span>Positions are estimated from predicted stop times.</span>
+      </p>
+    </div>
+    <div class="panel">
+      <h2 id="bus-count">Buses now</h2>
+      <ul id="buses"></ul>
+    </div>
+  </section>
+
+  <section class="tiles" aria-label="Totals so far" id="tiles"></section>
+
+  <section class="pair">
+    <div class="panel">
+      <h2>Minutes late, by hour</h2>
+      <p class="note">Dot: the typical bus. Bar: the middle half of buses.</p>
+      <div id="delay-chart" class="chart"></div>
+    </div>
+    <div class="panel">
+      <h2>Share on time, by hour</h2>
+      <p class="note">On time is 1 minute early to 5 min 59 s late.</p>
+      <div id="share-chart" class="chart"></div>
+    </div>
+  </section>
+  <details id="hours-details" hidden>
+    <summary>Show the hourly figures as a table</summary>
+    <div class="scroll"><table id="hours-table"></table></div>
+  </details>
+
+  <section class="pair">
+    <div class="panel">
+      <h2>How good are TfWM's predictions?</h2>
+      <p class="note">Typical error, and how often it was within 2 minutes.</p>
+      <div class="scroll" id="accuracy"></div>
+    </div>
+    <div class="panel">
+      <h2>Rain and delays</h2>
+      <p class="note">Not adjusted for time of day, so treat it as a first look.</p>
+      <div class="scroll" id="weather"></div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  Delays are TfWM's last estimate for each stop, not measured departures.
+  Bus data: Transport for West Midlands. Weather: <a href="https://open-meteo.com/">Open-Meteo.com</a>.
+</footer>
+<div id="tip" role="tooltip" hidden></div>
+<script src="/vendor/leaflet.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

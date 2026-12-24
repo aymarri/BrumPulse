@@ -30,6 +30,11 @@ def parse_time(text):
     return int(hours) * 3600 + int(minutes) * 60 + int(seconds)
 
 
+def _number(text):
+    text = (text or "").strip()
+    return float(text) if text else None
+
+
 @lru_cache(maxsize=64)
 def _day_start(service_date):
     # GTFS measures from noon minus 12 hours, which stays right when clocks change.
@@ -96,12 +101,13 @@ def load_route(path, number, agency_id=""):
                     depart if arrive is None else arrive,
                     arrive if depart is None else depart,
                 ))
-        for stops in times.values():
-            stops.sort()
-        used = {stop[1] for stops in times.values() for stop in stops}
+        for trip_stops in times.values():
+            trip_stops.sort()
+        used = {stop[1] for trip_stops in times.values() for stop in trip_stops}
         with _rows(archive, "stops.txt") as rows:
-            stop_names = {r["stop_id"]: r.get("stop_name", "")
-                          for r in rows if r["stop_id"] in used}
+            stops = {r["stop_id"]: (r.get("stop_name", ""), _number(r.get("stop_lat")),
+                                    _number(r.get("stop_lon")))
+                     for r in rows if r["stop_id"] in used}
 
         services = {trip[1] for trip in trips.values()}
         calendar, exceptions = {}, {}
@@ -113,7 +119,7 @@ def load_route(path, number, agency_id=""):
                 exceptions = {(r["service_id"], r["date"]): r["exception_type"] == "1"
                               for r in rows if r["service_id"] in services}
     return {"route_ids": route_ids, "trips": trips, "times": dict(times),
-            "stops": stop_names, "calendar": calendar, "exceptions": exceptions}
+            "stops": stops, "calendar": calendar, "exceptions": exceptions}
 
 
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")

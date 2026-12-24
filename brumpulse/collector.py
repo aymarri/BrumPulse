@@ -144,7 +144,8 @@ def poll_once(db, client, config, route_ids, schedule):
 
 
 def run(db, client, config, log=print, max_polls=None, sleep=time.sleep):
-    if not timetable_is_current(db, config) or timetable_due(db, time.time()):
+    if (not timetable_is_current(db, config) or timetable_due(db, time.time())
+            or not store.has_stop_points(db)):
         log("Downloading the timetable. This can take a few minutes.")
         try:
             refresh_timetable(db, client, config)

@@ -1,10 +1,14 @@
+import json
+import threading
+import urllib.error
+import urllib.request
 from datetime import date, datetime
 
 import pytest
 from google.transit import gtfs_realtime_pb2
 
 from brumpulse import __main__ as cli
-from brumpulse import analysis, collector, config, store, timetable
+from brumpulse import analysis, collector, config, dashboard, live, store, timetable, weather
 from brumpulse.api import ApiError, AuthError, Client
 from brumpulse.timetable import LONDON, to_timestamp
 
@@ -186,6 +190,21 @@ def test_only_buses_that_were_followed_to_the_stop_count(db):
     assert analysis.settled(db, "50") == ([(due, 0)], 1)
 
 
+def test_database_from_first_version_still_works(server, settings, db):
+    """Stage 1 databases have no coordinates: collect must fetch them, not fail."""
+    client = Client(settings)
+    collector.refresh_timetable(db, client, settings)
+    with db:
+        db.execute("DROP TABLE stop_points")
+        db.execute("DROP TABLE forecasts")
+        db.execute("CREATE TABLE stops (stop_id TEXT PRIMARY KEY, name TEXT)")
+    upgraded = store.connect(settings.db_path)
+    collector.run(upgraded, client, settings, lambda _: None, 1)
+    assert upgraded.execute("SELECT name, lat FROM stop_points WHERE stop_id = 'A'"
+                            ).fetchone() == ("Alpha", 52.40)
+    upgraded.close()
+
+
 def test_new_timetable_keeps_past_counts(db, tmp_path):
     def load(trip, now):
         path = tmp_path / "g.zip"
@@ -197,6 +216,89 @@ def test_new_timetable_keeps_past_counts(db, tmp_path):
                            "GROUP BY service_date"))
     assert days["2026-11-10"] == "old" and days["2026-11-13"] == "new"
     assert set(store.load_schedule(db)[1]) == {"new"}
+
+
+# --- forecast history ---
+
+def forecasts(db):
+    return db.execute("SELECT horizon, estimated_ts, made_ts FROM forecasts "
+                      "ORDER BY horizon").fetchall()
+
+
+def test_forecasts_are_kept_at_10_20_and_30_minutes(db):
+    due = ts(DAY, NINE + 300)
+    for minutes, late in ((40, 0), (30, 60), (29, 90), (19, 120), (10, 180), (2, 240)):
+        poll(db, due + late - minutes * 60, due + late)
+    assert forecasts(db) == [
+        (10, due + 180, due + 180 - 600),
+        (20, due + 120, due + 120 - 19 * 60),
+        (30, due + 60, due + 60 - 1800)]
+    assert db.execute("SELECT estimated_ts FROM estimates").fetchall() == [(due + 240,)]
+
+
+def test_forecast_missed_during_a_gap_is_not_made_up(db):
+    due = ts(DAY, NINE + 300)
+    poll(db, due - 25 * 60, due)       # between horizons: neither 30 nor 20
+    poll(db, due - 5 * 60, due)
+    assert forecasts(db) == []
+
+
+def test_accuracy_compares_forecast_and_timetable(db):
+    with db:
+        for i in range(40):
+            due = ts(DAY, NINE) + i * 60
+            db.execute("INSERT INTO estimates VALUES (?,?,?,?,?,?,?,?,?,?)",
+                       ("50", "2026-11-10", f"t{i}", 1, "A", 0, due, due + 300, due, due + 300))
+            db.execute("INSERT INTO forecasts VALUES (?,?,?,?,?,?,?)",
+                       ("50", "2026-11-10", f"t{i}", 1, 10, due - 300, due + 240))
+    end = ts(DAY, NINE * 2)
+    store.save_poll(db, "50", end, collector.Matched(end))
+    (row,) = analysis.accuracy(db, "50")
+    assert row == {"horizon": 10, "n": 40, "error": 60, "within": 1.0,
+                   "timetable_error": 300, "timetable_within": 0.0}
+
+
+# --- weather ---
+
+def weather_body(start, rain):
+    hours = [start + i * 3600 for i in range(len(rain))]
+    return json.dumps({"hourly": {
+        "time": hours, "temperature_2m": [5.0] * len(rain), "precipitation": rain,
+        "snowfall": [0.0] * len(rain), "wind_speed_10m": [10.0] * len(rain),
+        "wind_gusts_10m": [20.0] * len(rain)}}).encode()
+
+
+def test_weather_is_saved_without_future_or_empty_hours(server, db):
+    start, now = ts(DAY, 0), ts(DAY, 3 * 3600)
+    store.save_poll(db, "50", start, collector.Matched(start))
+    server.weather_body = weather_body(start, [0.0, 1.5, None, 0.0, 9.0])
+    assert weather.update(db, "50", now, base_url=server.url) == 3
+    assert db.execute("SELECT ts, rain_mm FROM weather ORDER BY ts").fetchall() == [
+        (start, 0.0), (start + 3600, 1.5), (start + 3 * 3600, 0.0)]
+    assert server.weather_query["start_date"] == ["2026-11-10"]
+    assert not {"app_id", "app_key"} & set(server.weather_query)
+
+
+@pytest.mark.parametrize("status,body", [
+    (400, b'{"error":true,"reason":"bad dates"}'), (500, b"oops"), (200, b"<html>"),
+    (200, b"{}")])
+def test_weather_problems_are_explained(server, db, status, body):
+    store.save_poll(db, "50", ts(DAY, 0), collector.Matched(ts(DAY, 0)))
+    server.weather_status, server.weather_body = status, body
+    with pytest.raises(weather.WeatherError):
+        weather.update(db, "50", ts(DAY, 3600), base_url=server.url)
+    assert db.execute("SELECT COUNT(*) FROM weather").fetchone()[0] == 0
+
+
+def test_rain_is_matched_to_the_hour_it_fell_in(db):
+    # Open-Meteo's 10:00 figure is the rain that fell from 09:00 to 10:00.
+    with db:
+        db.executemany("INSERT INTO weather VALUES (?,5,?,0,10,20)",
+                       [(ts(DAY, 10 * 3600), 2.0), (ts(DAY, 11 * 3600), 0.0)])
+    visits = [(ts(DAY, NINE), 600), (ts(DAY, NINE + 3599), 600), (ts(DAY, NINE + 3600), 0)]
+    split = analysis.by_weather(db, visits)
+    assert (split["wet"]["n"], split["wet"]["on_time"]) == (2, 0)
+    assert (split["dry"]["n"], split["dry"]["on_time"], split["dry"]["hours"]) == (1, 1, 1)
 
 
 # --- analysis ---
@@ -292,3 +394,77 @@ def test_chart_is_drawn(db, tmp_path):
     out = tmp_path / "c.png"
     assert [h["hour"] for h in analysis.chart(db, "50", out)] == [7, 8, 12, 0]
     assert out.read_bytes().startswith(b"\x89PNG")
+
+
+# --- live positions and dashboard ---
+
+@pytest.fixture
+def road(db, tmp_path):
+    """One trip A, B, C at 09:00, 09:05 and 09:10, with nothing collected yet."""
+    path = tmp_path / "g.zip"
+    path.write_bytes(gtfs_zip({"T": [("A", NINE), ("B", NINE + 300), ("C", NINE + 600)]}))
+    store.save_timetable(db, "50", "NX", timetable.load_route(path, "50", "NX"), ts(DAY, NINE))
+    return db
+
+
+def test_bus_is_placed_between_stops_by_time(road):
+    due = ts(DAY, NINE + 300)
+    poll(road, due + 270, due + 420)          # 7 minutes late at B, so it left A at 09:07
+    (bus,) = live.buses(road, "50", due + 270)["buses"]
+    assert (bus["next_stop"], bus["delay"], bus["state"]) == ("Beta", 420, "late")
+    assert bus["lat"] == pytest.approx(52.41) and bus["lon"] == pytest.approx(-1.89)
+    assert bus["towards"] == "City"
+
+
+def test_buses_not_yet_started_or_finished_are_hidden(road):
+    due = ts(DAY, NINE + 300)
+    poll(road, due - 400, due)
+    assert live.buses(road, "50", due - 400)["buses"] == []
+    poll(road, due + 280, due)
+    assert len(live.buses(road, "50", due + 280)["buses"]) == 1
+    assert live.buses(road, "50", due + 301)["buses"] == []
+
+
+def test_old_data_shows_no_buses(road):
+    due = ts(DAY, NINE + 300)
+    poll(road, due - 100, due)
+    result = live.buses(road, "50", due + 250)
+    assert result["stale"] and result["buses"] == []
+
+
+def test_route_map_has_each_stretch_once(road):
+    drawn = live.route_map(road)
+    assert {s["name"] for s in drawn["stops"]} == {"Alpha", "Beta", "Gamma"}
+    assert sorted(drawn["lines"]) == [[[52.40, -1.90], [52.42, -1.88]],
+                                      [[52.42, -1.88], [52.44, -1.90]]]
+
+
+@pytest.fixture
+def page(settings):
+    server = dashboard.Server(settings, 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
+
+
+def test_dashboard_works_with_an_empty_database(page):
+    for path in dashboard.FILES:
+        assert urllib.request.urlopen(page + path).status == 200
+    answer = {name: json.load(urllib.request.urlopen(f"{page}/api/{name}"))
+              for name in ("summary", "live", "route")}
+    assert answer["summary"]["visits"] == 0 and answer["summary"]["hours"] == []
+    assert answer["live"]["stale"] and answer["route"] == {"stops": [], "lines": []}
+
+
+@pytest.mark.parametrize("path", ["/../config.py", "/.env", "/vendor/../../api.py"])
+def test_dashboard_serves_only_its_own_files(page, path):
+    with pytest.raises(urllib.error.HTTPError) as caught:
+        urllib.request.urlopen(page + path)
+    assert caught.value.code == 404
+
+
+def test_dashboard_reads_while_collecting(page, server, settings, db):
+    collector.run(db, Client(settings), settings, lambda _: None, 2, lambda _: None)
+    answer = json.load(urllib.request.urlopen(page + "/api/live"))
+    assert not answer["stale"] and len(answer["buses"]) >= 1

@@ -1,0 +1,85 @@
+:root {
+  color-scheme: light dark;
+  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --muted: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --series: #257de0; --series-soft: #9dc8f7;
+  --early: #fbb315; --on-time: #0aac23; --late: #dc3c3d;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --muted: #9c9c9c;
+    --grid: #303030; --axis: #474747; --series: #338ced; --series-soft: #1757ac;
+  }
+  .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(.9) contrast(.85); }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink);
+  font: 15px/1.45 system-ui, "Segoe UI", sans-serif; }
+header, main, footer { max-width: 1240px; margin: 0 auto; padding: 0 20px; }
+header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 4px 20px; padding-top: 18px; padding-bottom: 14px; }
+h1 { display: flex; align-items: center; gap: 12px; margin: 0; font-size: 22px; }
+/* The number display on the front of the bus. */
+.blind { background: #111; color: #ffb000; border-radius: 4px; padding: 2px 12px;
+  font: 700 26px/1.25 ui-monospace, Consolas, monospace; letter-spacing: 1px; }
+#freshness { margin: 0; color: var(--muted); }
+#freshness.problem { color: var(--ink); font-weight: 600; }
+h2 { margin: 0; font-size: 16px; }
+.note { margin: 2px 0 10px; color: var(--muted); font-size: 13px; }
+.panel { background: var(--surface); border: 1px solid var(--grid); border-radius: 8px;
+  padding: 16px; min-width: 0; }
+.live { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 16px; }
+.live > .panel { display: flex; flex-direction: column; max-height: 480px; }
+#map { height: 480px; border: 1px solid var(--grid); border-radius: 8px;
+  background: var(--surface); z-index: 0; }
+.key { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 8px 0 0;
+  color: var(--muted); font-size: 13px; }
+.dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%;
+  margin-right: 6px; background: var(--axis); }
+.dot.early { background: var(--early); }
+.dot.on_time { background: var(--on-time); }
+.dot.late { background: var(--late); }
+#buses { list-style: none; margin: 10px 0 0; padding: 0; overflow-y: auto; }
+#buses li + li { border-top: 1px solid var(--grid); }
+#buses button { display: grid; grid-template-columns: 1fr auto; gap: 0 12px; width: 100%;
+  padding: 9px 4px; background: none; border: 0; color: inherit; font: inherit;
+  text-align: left; cursor: pointer; }
+#buses button:hover { background: var(--page); }
+:focus-visible { outline: 2px solid var(--series); outline-offset: 1px; }
+#buses small { color: var(--muted); font-size: 13px; }
+.when { white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
+.empty { margin: 8px 0; color: var(--muted); }
+.tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px;
+  margin: 24px 0 16px; }
+.tile strong { display: block; font-size: 30px; line-height: 1.2; font-weight: 600; }
+.tile span { color: var(--muted); font-size: 13px; }
+.pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px;
+  margin-top: 16px; }
+.chart svg { display: block; width: 100%; height: auto; }
+.chart text { fill: var(--muted); font-size: 12px; }
+.chart text.value { fill: var(--ink); }
+.chart .hit { fill: transparent; }
+.chart .hit:hover { fill: var(--ink); fill-opacity: .05; }
+details { margin-top: 10px; }
+summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { padding: 7px 10px 7px 0; border-bottom: 1px solid var(--grid); text-align: right; }
+th { color: var(--muted); font-weight: 500; font-size: 13px; }
+th:first-child, td:first-child { text-align: left; }
+/* Map label: the coloured dot repeats what the number says. */
+.bus { display: flex; align-items: center; justify-content: center; gap: 5px;
+  background: var(--surface); color: var(--ink); border: 1px solid var(--axis);
+  border-radius: 12px; font: 600 12px/1 system-ui, "Segoe UI", sans-serif;
+  box-shadow: 0 1px 4px rgb(0 0 0 / .3); }
+.bus .dot { margin: 0; }
+#tip { position: fixed; z-index: 10; pointer-events: none; background: var(--surface);
+  color: var(--ink); border: 1px solid var(--axis); border-radius: 6px; padding: 7px 10px;
+  font-size: 13px; white-space: pre-line; box-shadow: 0 2px 8px rgb(0 0 0 / .2); }
+footer { padding-top: 24px; padding-bottom: 32px; color: var(--muted); font-size: 13px; }
+footer a { color: inherit; }
+@media (max-width: 860px) {
+  .live, .pair { grid-template-columns: minmax(0, 1fr); }
+  .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .live > .panel { max-height: none; }
+  #map { height: 360px; }
+}

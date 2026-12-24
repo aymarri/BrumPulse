@@ -18,13 +18,22 @@ def is_on_time(delay):
     return EARLY_LIMIT <= delay < LATE_LIMIT
 
 
+# An hour counts as wet from this much rain. Below it is a trace nobody would notice.
+WET_MM = 0.2
+CLOSE = 120  # a forecast within 2 minutes counts as close
+
+
+def _latest_feed(db, route):
+    return db.execute("SELECT MAX(feed_ts) FROM polls WHERE route = ? AND ok = 1",
+                      (route,)).fetchone()[0] or 0
+
+
 def settled(db, route):
     """[(scheduled_ts, delay seconds)] for buses that have been, plus the number rejected.
 
     Final stops are left out: arriving early at the end of the line is not a fault.
     """
-    latest = db.execute("SELECT MAX(feed_ts) FROM polls WHERE route = ? AND ok = 1",
-                        (route,)).fetchone()[0] or 0
+    latest = _latest_feed(db, route)
     rows = db.execute(
         "SELECT scheduled_ts, estimated_ts - scheduled_ts, estimated_ts - last_seen_ts "
         "FROM estimates WHERE route = ? AND is_last = 0 AND estimated_ts <= ?",
@@ -46,6 +55,62 @@ def by_hour(observations):
                        "low": low, "high": high,
                        "on_time": sum(map(is_on_time, delays)) / len(delays)})
     return result
+
+
+def accuracy(db, route):
+    """How close TfWM's forecasts came, next to simply trusting the timetable.
+
+    The truth here is TfWM's own last estimate, under the same rules as `settled`.
+    """
+    groups = defaultdict(list)
+    for horizon, forecast, final, scheduled in db.execute(
+            """SELECT f.horizon, f.estimated_ts, e.estimated_ts, e.scheduled_ts
+               FROM forecasts f JOIN estimates e USING
+                   (route, service_date, trip_id, stop_sequence)
+               WHERE f.route = ? AND e.is_last = 0 AND e.estimated_ts <= ?
+                 AND e.estimated_ts - e.last_seen_ts <= ?""",
+            (route, _latest_feed(db, route), MAX_LEAD)):
+        groups[horizon].append((abs(final - forecast), abs(final - scheduled)))
+    result = []
+    for horizon, pairs in sorted(groups.items()):
+        if len(pairs) < MIN_HOUR_SAMPLE:
+            continue
+        forecast, table = zip(*pairs)
+        result.append({
+            "horizon": horizon, "n": len(pairs),
+            "error": median(forecast), "within": sum(e <= CLOSE for e in forecast) / len(pairs),
+            "timetable_error": median(table),
+            "timetable_within": sum(e <= CLOSE for e in table) / len(pairs)})
+    return result
+
+
+def by_weather(db, observations):
+    """Split stop visits into wet and dry hours. Not adjusted for time of day."""
+    rain = dict(db.execute("SELECT ts, rain_mm FROM weather WHERE rain_mm IS NOT NULL"))
+    groups = {"wet": ([], set()), "dry": ([], set())}
+    for scheduled, delay in observations:
+        hour_end = scheduled - scheduled % 3600 + 3600
+        if hour_end in rain:
+            delays, hours = groups["wet" if rain[hour_end] >= WET_MM else "dry"]
+            delays.append(delay)
+            hours.add(hour_end)
+    return {name: {"n": len(delays), "hours": len(hours),
+                   "on_time": sum(map(is_on_time, delays)) / len(delays) if delays else None,
+                   "median": median(delays) if delays else None}
+            for name, (delays, hours) in groups.items()}
+
+
+def coverage(db, route, since, now):
+    """(trips due, seen live, marked cancelled) between two times."""
+    return db.execute(
+        """SELECT COUNT(*), COALESCE(SUM(EXISTS (
+                    SELECT 1 FROM estimates e WHERE e.route = t.route
+                    AND e.service_date = t.service_date AND e.trip_id = t.trip_id)), 0),
+                  COALESCE(SUM(EXISTS (
+                    SELECT 1 FROM cancelled c WHERE c.route = t.route
+                    AND c.service_date = t.service_date AND c.trip_id = t.trip_id)), 0)
+           FROM timetabled t WHERE route = ? AND start_ts BETWEEN ? AND ?""",
+        (route, since, int(now))).fetchone()
 
 
 def gaps(db, route, poll_seconds):
@@ -86,15 +151,7 @@ def status(db, config, now):
     else:
         lines.append("Gaps: none")
 
-    due, seen, cancelled = db.execute(
-        """SELECT COUNT(*), COALESCE(SUM(EXISTS (
-                    SELECT 1 FROM estimates e WHERE e.route = t.route
-                    AND e.service_date = t.service_date AND e.trip_id = t.trip_id)), 0),
-                  COALESCE(SUM(EXISTS (
-                    SELECT 1 FROM cancelled c WHERE c.route = t.route
-                    AND c.service_date = t.service_date AND c.trip_id = t.trip_id)), 0)
-           FROM timetabled t WHERE route = ? AND start_ts BETWEEN ? AND ?""",
-        (route, first, int(now))).fetchone()
+    due, seen, cancelled = coverage(db, route, first, now)
     if due:
         lines.append(f"Timetabled trips due so far: {due}. Seen live: {seen} "
                      f"({seen / due:.0%}). Marked cancelled: {cancelled}")
@@ -114,6 +171,11 @@ def status(db, config, now):
         if zero > 0.2:
             lines.append(f"Warning: {zero:.0%} of delays are exactly zero. The feed may be "
                          "repeating the timetable for buses it cannot track.")
+    saved = db.execute("SELECT COUNT(*) FROM forecasts WHERE route = ?", (route,)).fetchone()[0]
+    hours = db.execute("SELECT COUNT(*) FROM weather").fetchone()[0]
+    lines.append(f"Forecasts saved at 10, 20 and 30 minutes ahead: {saved}")
+    lines.append(f"Hours of weather saved: {hours}"
+                 + ("" if hours else ". Run: python -m brumpulse weather"))
     return "\n".join(lines)
 
 

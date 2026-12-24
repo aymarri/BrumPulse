@@ -31,7 +31,8 @@ def gtfs_zip(trips, start="20200101", end="20401231"):
                                     for t, stops in trips.items()
                                     for i, (stop, s) in enumerate(stops, 1))
                           + "other,08:00:00,08:00:00,A,1\n",
-        "stops.txt": "stop_id,stop_name\nA,Alpha\nB,Beta\nC,Gamma\n",
+        "stops.txt": "stop_id,stop_name,stop_lat,stop_lon\nA,Alpha,52.40,-1.90\n"
+                     "B,Beta,52.42,-1.88\nC,Gamma,52.44,-1.90\n",
         "calendar.txt": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
                         f"sunday,start_date,end_date\nALL,1,1,1,1,1,1,1,{start},{end}\n",
     }
@@ -77,6 +78,7 @@ class FakeTfwm:
 
     def __init__(self, trips, delay=120):
         self.trips, self.delay, self.script, self.live_requests = trips, delay, [], 0
+        self.weather_status, self.weather_body, self.weather_query = 200, b"{}", None
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -86,6 +88,9 @@ class FakeTfwm:
             def do_GET(self):
                 url = urlparse(self.path)
                 query = parse_qs(url.query)
+                if url.path == "/v1/forecast":
+                    outer.weather_query = query
+                    return self.reply(outer.weather_status, outer.weather_body)
                 if query.get("app_key") != [APP_KEY] or query.get("app_id") != [APP_ID]:
                     return self.reply(403, b"Authentication failed")
                 if url.path == "/gtfs/tfwm_gtfs.zip":
