@@ -5,7 +5,8 @@ import webbrowser
 from contextlib import closing
 from pathlib import Path
 
-from . import analysis, awake, collector, config, dashboard, store, timetable, weather
+from . import (analysis, autostart, awake, collector, config, dashboard, lock, store, timetable,
+               weather)
 from .api import ApiError, Client
 
 
@@ -46,6 +47,22 @@ def print_accuracy(rows):
               f"  {r['timetable_error'] / 60:4.1f} min, {r['timetable_within']:4.0%}")
 
 
+def set_autostart(switch):
+    on = autostart.is_on()  # first, because it says if this is not Windows
+    if switch == "on":
+        config.load()  # explains now, not at the next login, if the key is missing
+        autostart.turn_on(Path.cwd())
+        print("Recording will start each time you log in, in its own window.\n"
+              "Windows will not go to sleep by itself while it runs. Close the window to stop.")
+    elif switch == "off":
+        autostart.turn_off()
+        print("Recording will no longer start when you log in. "
+              "If it is running now, it carries on until you stop it.")
+    else:
+        print(f"Autostart is {'on' if on else 'off'}. "
+              "Change it with: python -m brumpulse autostart on, or off")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="brumpulse", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -60,6 +77,8 @@ def main(argv=None):
     page = commands.add_parser("dashboard", help="open the live map and charts")
     page.add_argument("--port", type=int, default=8050)
     page.add_argument("--no-browser", action="store_true", help="do not open a browser")
+    login = commands.add_parser("autostart", help="record whenever you log in to Windows")
+    login.add_argument("switch", nargs="?", choices=("on", "off"))
     args = parser.parse_args(argv)
 
     try:
@@ -79,12 +98,16 @@ def main(argv=None):
                 return 1
             return 0
 
+        if args.command == "autostart":
+            set_autostart(args.switch)
+            return 0
+
         if args.command == "dashboard":
             return serve_dashboard(settings, args.port, not args.no_browser)
 
         with closing(store.connect(settings.db_path)) as db:
             if args.command == "collect":
-                with awake.keep_awake() as working:
+                with lock.only_one(settings.data_dir), awake.keep_awake() as working:
                     if working:
                         print("Windows will not go to sleep by itself while this runs.")
                     collector.run(db, Client(settings), settings,
@@ -106,7 +129,8 @@ def main(argv=None):
     except KeyboardInterrupt:
         print("\nStopped. Everything collected so far is saved.")
     except (config.ConfigError, ApiError, timetable.TimetableError,
-            weather.WeatherError, ValueError) as error:
+            weather.WeatherError, lock.AlreadyRunning, autostart.AutostartError,
+            ValueError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
     return 0

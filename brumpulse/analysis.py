@@ -1,9 +1,9 @@
 """Turn what was recorded into a status report and a chart."""
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from statistics import median, quantiles
 
-from .timetable import LONDON
+from .timetable import LONDON, to_timestamp
 
 # Official definition: from 1 minute early to 5 minutes 59 seconds late.
 EARLY_LIMIT = -60
@@ -36,6 +36,8 @@ VISITS = """
             AND d.stop_sequence = t.stop_sequence))
 """
 MIN_HOUR_SAMPLE = 30
+# How many days to record each hour on, so that one odd day does not decide the result.
+DAYS_WANTED = {"Weekdays": 3, "Saturdays": 1, "Sundays": 1}
 
 
 def is_on_time(delay):
@@ -174,6 +176,70 @@ def coverage(db, route, poll_seconds):
     return tuple(map(sum, zip(*counts))) or (0, 0, 0)
 
 
+def _slot(ts):
+    """(bus day, kind of day, hour). The bus day starts at 4am, so buses after midnight
+    belong to the evening before."""
+    local = datetime.fromtimestamp(ts, LONDON)
+    day = (local.replace(tzinfo=None) - timedelta(hours=4)).date()
+    kind = {5: "Saturdays", 6: "Sundays"}.get(day.weekday(), "Weekdays")
+    return day, kind, local.hour
+
+
+def days_by_hour(db, route, observations):
+    """On how many days each hour was recorded, for the hours in which buses run.
+
+    A day counts once it has MIN_HOUR_SAMPLE delays in that hour. Hours that could hardly
+    reach that, because few buses run, are left out.
+    """
+    running = defaultdict(int)
+    for day, hour, stops in db.execute(
+            """SELECT service_date, depart / 3600, COUNT(*)
+               FROM timetabled JOIN sched_stops USING (trip_id)
+               WHERE route = ? AND is_last = 0 GROUP BY 1, 2""", (route,)):
+        running[_slot(to_timestamp(date.fromisoformat(day), hour * 3600))] += stops
+    slots = {(kind, hour) for (_, kind, hour), stops in running.items()
+             if stops >= 2 * MIN_HOUR_SAMPLE}
+    delays = defaultdict(int)
+    for scheduled, _ in observations:
+        delays[_slot(scheduled)] += 1
+    done = defaultdict(int)
+    for (_, kind, hour), count in delays.items():
+        done[kind, hour] += count >= MIN_HOUR_SAMPLE
+    return [{"hour": hour, "days": {kind: done[kind, hour] for kind in DAYS_WANTED
+                                    if (kind, hour) in slots}}
+            for hour in sorted({hour for _, hour in slots}, key=lambda h: (h - 4) % 24)]
+
+
+def days_table(rows):
+    if not rows:
+        return []
+    lines = ["Days recorded for each hour. Public holidays count as ordinary days here:",
+             "  Hour  " + "".join(f"{kind:>12}" for kind in DAYS_WANTED)]
+    for row in rows:
+        cells = ["-" if kind not in row["days"]
+                 else "done" if row["days"][kind] >= wanted
+                 else f"{row['days'][kind]} of {wanted}"
+                 for kind, wanted in DAYS_WANTED.items()]
+        lines.append(f"  {row['hour']:02d}:00 " + "".join(f"{cell:>12}" for cell in cells))
+    return lines
+
+
+def waiting_past_first_stop(db, route):
+    """(suspicious trips, trips checked). A bus that left its first stop early and was on
+    time at the next was probably parked just past it, and had not really left."""
+    return db.execute(
+        """SELECT COALESCE(SUM(late < :early AND next_late - late >= :jump), 0), COUNT(*)
+           FROM (SELECT service_date, trip_id, stop_sequence, left_ts - scheduled_ts AS late,
+                        LEAD(left_ts - scheduled_ts) OVER (
+                            PARTITION BY service_date, trip_id ORDER BY stop_sequence) AS next_late
+                 FROM departures WHERE route = :route)
+           JOIN (SELECT service_date, trip_id, MIN(stop_sequence) AS stop_sequence
+                 FROM trip_stops WHERE route = :route GROUP BY service_date, trip_id)
+           USING (service_date, trip_id, stop_sequence)
+           WHERE next_late IS NOT NULL""",
+        {"route": route, "early": EARLY_LIMIT, "jump": CLOSE}).fetchone()
+
+
 def _when(ts):
     return datetime.fromtimestamp(ts, LONDON).strftime("%a %d %b %H:%M")
 
@@ -233,12 +299,17 @@ def status(db, config, now):
         if zero > 0.2:
             lines.append(f"Warning: {zero:.0%} of delays are exactly zero. The feed may be "
                          "repeating the timetable for buses it cannot track.")
+    odd, checked = waiting_past_first_stop(db, route)
+    if checked >= 20 and odd / checked > 0.1:
+        lines.append(f"Warning: {odd} of {checked} buses seem to have left their first stop "
+                     "early but were on time at the next. They may have been waiting just past "
+                     "it, which makes the first stop look worse than it is.")
     saved = db.execute("SELECT COUNT(*) FROM forecasts WHERE route = ?", (route,)).fetchone()[0]
     hours = db.execute("SELECT COUNT(*) FROM weather").fetchone()[0]
     lines.append(f"Forecasts saved at 10, 20 and 30 minutes ahead: {saved}")
     lines.append(f"Hours of weather saved: {hours}"
                  + ("" if hours else ". Run: python -m brumpulse weather"))
-    return "\n".join(lines)
+    return "\n".join(lines + days_table(days_by_hour(db, route, good)))
 
 
 SURFACE, INK, MUTED = "#ffffff", "#191919", "#666666"

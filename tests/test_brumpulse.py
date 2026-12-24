@@ -336,6 +336,41 @@ def test_by_hour_uses_local_time_and_hides_thin_hours():
 
 
 @pytest.fixture
+def busy_route(db, tmp_path):
+    """A bus every 3 minutes from 09:00 and from midnight, for an hour each, with five
+    stops a minute apart. One lonely bus runs at 05:00."""
+    trips = {f"{h}-{m}": [(s, h * 3600 + (m + i) * 60) for i, s in enumerate("ABCAB")]
+             for h in (9, 24) for m in range(0, 55, 3)}
+    trips["lonely"] = [("A", 18000), ("B", 18300)]
+    path = tmp_path / "g.zip"
+    path.write_bytes(gtfs_zip(trips))
+    store.save_timetable(db, "50", "NX", timetable.load_route(path, "50", "NX"), ts(DAY, NINE))
+    return db
+
+
+def test_hours_are_counted_by_kind_of_day(busy_route):
+    tuesday, wednesday, saturday = DAY, date(2026, 11, 11), date(2026, 11, 14)
+    visits = ([(ts(day, NINE + i), 0) for day in (tuesday, wednesday, saturday)
+               for i in range(30)]
+              + [(ts(date(2026, 11, 12), NINE + i), 0) for i in range(29)]  # one too few
+              + [(ts(date(2026, 11, 15), 60 + i), 0) for i in range(30)])   # Saturday night
+    assert analysis.days_by_hour(busy_route, "50", visits) == [
+        {"hour": 9, "days": {"Weekdays": 2, "Saturdays": 1, "Sundays": 0}},
+        {"hour": 0, "days": {"Weekdays": 0, "Saturdays": 1, "Sundays": 0}}]
+
+
+def test_status_shows_what_is_left_to_record(busy_route, settings):
+    store.save_poll(busy_route, "50", ts(DAY, NINE), collector.Matched(ts(DAY, NINE)))
+    text = analysis.status(busy_route, settings, ts(DAY, NINE + 60))
+    assert "09:00       0 of 3      0 of 1      0 of 1" in text
+
+
+def test_hours_with_enough_days_are_marked_done():
+    rows = [{"hour": 9, "days": {"Weekdays": 4, "Saturdays": 1}}]
+    assert analysis.days_table(rows)[-1] == "  09:00         done        done           -"
+
+
+@pytest.fixture
 def offline_from_nine_to_ten(db):
     """Recorded 08:59 to 09:01 and 10:00 to 10:02, with one bus due in each stretch,
     one while offline, and one after recording stopped. Only the 09:00 bus was seen."""

@@ -10,7 +10,7 @@ centre through Moseley and Kings Heath.
 
 ![The BrumPulse dashboard: a live map of route 50, a list of buses with minutes late, and charts of delay by hour](docs/dashboard-example.jpg)
 
-*Example with simulated data. Real results will replace it after the first full week.*
+*Example with simulated data. Real results will replace it once there are findings.*
 
 ## Why
 
@@ -85,7 +85,8 @@ Run each one as `.venv\Scripts\python -m brumpulse <command>`.
 | `routes 50` | Checks the key and lists who runs route 50 |
 | `collect` | Records until you press Ctrl+C |
 | `dashboard` | Opens the live map and charts in your browser |
-| `status` | Shows progress, failures and gaps for each feed, and how the delays were measured |
+| `status` | Shows progress, failures and gaps for each feed, how the delays were measured, and which hours still need recording |
+| `autostart on` | Starts recording each time you log in to Windows. `autostart off` stops that |
 | `weather` | Fetches the weather for the days collected, up to 90 days back |
 | `accuracy` | Compares TfWM's predictions with when each bus left |
 | `chart` | Saves the hourly chart to `data/delays.png` |
@@ -93,17 +94,24 @@ Run each one as `.venv\Scripts\python -m brumpulse <command>`.
 Leave `collect` running and use the others in a second window. The dashboard is only visible on
 your own computer.
 
-### Recording for a week
+### Recording on a laptop
 
-- `collect` keeps Windows from going to sleep by itself, but closing a laptop's lid or a restart
-  for updates still stops it. Plug it in and pause updates.
-- Stopping is safe. Run `collect` again and it carries on; the time off is logged as a gap.
+It does not have to run day and night. Record whenever the laptop is on, for a week or two.
+
+- `status` ends with a table of how many days each hour has been recorded on. Aim for three
+  weekdays, a Saturday and a Sunday, so that one odd day does not decide the result. A day counts
+  for an hour once it has 30 delays.
+- Stopping is safe. Run `collect` again and it carries on; the time off is logged as a gap. A
+  second `collect` is refused while one is running.
+- `autostart on` saves you remembering. It opens a window at each login; close it to stop.
+- `collect` keeps Windows from going to sleep by itself, so plug the laptop in. Closing the lid or
+  a restart for updates still stops the recording.
 - Both feeds cover the whole region. In the daytime a predictions download is about 2.5 MB and a
-  locations download about 0.14 MB, so a week comes to about 28 GB at most. Record for an hour
+  locations download about 0.14 MB: about 165 MB an hour, or 28 GB a week day and night. Record an hour
   and check "GB received" in `status` first. If it is too much, raise `POLL_SECONDS` in `.env`, but
   not above 90, so that one failed download never loses a prediction.
 - If you made `.env` before locations were added, it may still say `POLL_SECONDS=30`. Change it
-  to 60, or a week will be 50 GB or more.
+  to 60, or it will download about twice as much.
 
 ## How delays are measured
 
@@ -120,7 +128,7 @@ your own computer.
 
 ## Limitations
 
-- **There are no findings yet.** The program works on the live feed, but a full week has not
+- **There are no findings yet.** The program works on the live feed, but not enough days have
   been recorded.
 - **Departure times are not exact.** Locations come every 20 to 30 seconds. A bus that stood at a
   stop is timed from where it was last seen standing, so it may be up to half a minute early.
@@ -132,6 +140,10 @@ your own computer.
   time, so a bus 7 minutes late is judged on an estimate made 7 minutes before it came.
 - **Location recording is new.** It has been tested with simulated buses and a one-minute check of
   the live feed, not yet with a full day.
+- **A bus waiting just past its first stop can look as if it left early.** `status` warns if many
+  seem to.
+- **Hours that were not recorded are missing.** Recording on a laptop leaves out most of the night.
+- **Public holidays are treated as ordinary days**, although fewer buses run and roads are quieter.
 - **It checks every stop except the last.** Official figures use selected timing points, so the
   two are not directly comparable.
 - **Buses that TfWM does not track are missing**, which could make results look better or worse.
@@ -142,8 +154,8 @@ your own computer.
 ## Roadmap
 
 - [x] **1. First version:** record one route, chart its delays, live dashboard
-- [ ] **First full week of data**, with findings published here
-- [ ] **2. Unattended pipeline:** run on a server, with a database that suits more routes
+- [ ] **First findings**, published here once each hour has been recorded on enough days
+- [ ] **2. More routes:** follow several at once, with a database that suits them
 - [ ] **3. Analysis:** what drives delays, including weather, and whether some areas are served worse
 - [ ] **4. Prediction:** forecast delays 10 to 30 minutes ahead, and try to beat TfWM's own
 - [ ] **5. Public site:** open to anyone, not just the person running it
@@ -164,6 +176,7 @@ push.
 | `timetable.py`, `api.py`, `weather.py` | Read the outside data |
 | `store.py` | Database tables and writes |
 | `analysis.py` | Delays, accuracy, weather comparison and status |
+| `autostart.py`, `lock.py`, `awake.py` | Starting with Windows, one recording at a time, staying awake |
 | `live.py`, `dashboard.py`, `web/` | Where the buses are now, and the web page |
 
 ## Licence

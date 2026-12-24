@@ -372,3 +372,32 @@ def test_accuracy_says_what_the_truth_was(capsys, measured, said):
     cli.print_accuracy([{"horizon": 10, "n": 40, "error": 60, "within": 1.0, "measured": measured,
                          "timetable_error": 300, "timetable_within": 0.0}])
     assert said in capsys.readouterr().out
+
+
+# --- buses that wait just past their first stop ---
+
+def leave(db, trips):
+    """trips: [(delay at the first stop, delay at the second)]"""
+    with db:
+        for i, delays in enumerate(trips):
+            for seq in (1, 2, 3):
+                db.execute("INSERT INTO trip_stops VALUES (?,?,?,?,'A',?,?,52.4,-1.9)",
+                           ("50", "2026-11-10", f"t{i}", seq, TIMES[seq], TIMES[seq]))
+            for seq, late in enumerate(delays, 1):
+                if late is not None:
+                    db.execute("INSERT INTO departures VALUES ('50','2026-11-10',?,?,?,?)",
+                               (f"t{i}", seq, TIMES[seq], TIMES[seq] + late))
+
+
+def test_buses_early_only_at_the_first_stop_are_noticed(db):
+    leave(db, [(-400, 30), (-90, 40),        # parked past the stop, then on time
+               (-120, -100), (60, 200),      # really early, and on time
+               (None, 30), (-400, None)])    # not enough to tell
+    assert analysis.waiting_past_first_stop(db, "50") == (2, 4)
+
+
+@pytest.mark.parametrize("odd,warned", [(5, True), (1, False)])
+def test_status_warns_only_if_many_do_it(db, settings, odd, warned):
+    predict(db, NINE, 0)
+    leave(db, [(-400, 30)] * odd + [(0, 30)] * 20)
+    assert ("first stop" in analysis.status(db, settings, NINE + 60)) is warned
