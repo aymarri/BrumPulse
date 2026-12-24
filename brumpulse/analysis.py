@@ -8,9 +8,23 @@ from .timetable import LONDON
 # Official definition: from 1 minute early to 5 minutes 59 seconds late.
 EARLY_LIMIT = -60
 LATE_LIMIT = 360
-# An estimate counts only if it was still being updated this close to the bus's time.
-# Otherwise the bus dropped out of the feed, or we were offline, and it is a guess.
+# How long before it was needed an estimate, or the bus itself, may have been last seen.
+# Longer means the bus dropped out of the feed, or we were offline, and it is a guess.
 MAX_LEAD = 180
+# TfWM drops a stop once the bus has passed it or its timetabled time has gone, whichever
+# is first. So a late bus's last estimate is as old as the bus is late. It still counts,
+# as long as the bus was followed until it came, or until its last stop was dropped.
+VISITS = """
+    WITH tracked AS (
+        SELECT *, MAX(last_seen_ts) OVER trip AS bus_seen_ts,
+               MAX(scheduled_ts) OVER trip AS trip_end_ts
+        FROM estimates WHERE route = :route
+        WINDOW trip AS (PARTITION BY service_date, trip_id)),
+    visits AS (
+        SELECT *, MIN(estimated_ts, scheduled_ts) - last_seen_ts <= :lead
+                  AND MIN(estimated_ts, trip_end_ts) - bus_seen_ts <= :lead AS followed
+        FROM tracked WHERE is_last = 0 AND estimated_ts <= :latest)
+"""
 MIN_HOUR_SAMPLE = 30
 
 
@@ -28,17 +42,19 @@ def _latest_feed(db, route):
                       (route,)).fetchone()[0] or 0
 
 
+def _limits(db, route):
+    return {"route": route, "latest": _latest_feed(db, route), "lead": MAX_LEAD}
+
+
 def settled(db, route):
     """[(scheduled_ts, delay seconds)] for buses that have been, plus the number rejected.
 
     Final stops are left out: arriving early at the end of the line is not a fault.
     """
-    latest = _latest_feed(db, route)
     rows = db.execute(
-        "SELECT scheduled_ts, estimated_ts - scheduled_ts, estimated_ts - last_seen_ts "
-        "FROM estimates WHERE route = ? AND is_last = 0 AND estimated_ts <= ?",
-        (route, latest)).fetchall()
-    good = [(scheduled, delay) for scheduled, delay, lead in rows if lead <= MAX_LEAD]
+        VISITS + "SELECT scheduled_ts, estimated_ts - scheduled_ts, followed FROM visits",
+        _limits(db, route)).fetchall()
+    good = [(scheduled, delay) for scheduled, delay, followed in rows if followed]
     return good, len(rows) - len(good)
 
 
@@ -64,12 +80,10 @@ def accuracy(db, route):
     """
     groups = defaultdict(list)
     for horizon, forecast, final, scheduled in db.execute(
-            """SELECT f.horizon, f.estimated_ts, e.estimated_ts, e.scheduled_ts
-               FROM forecasts f JOIN estimates e USING
+            VISITS + """SELECT f.horizon, f.estimated_ts, v.estimated_ts, v.scheduled_ts
+               FROM visits v JOIN forecasts f USING
                    (route, service_date, trip_id, stop_sequence)
-               WHERE f.route = ? AND e.is_last = 0 AND e.estimated_ts <= ?
-                 AND e.estimated_ts - e.last_seen_ts <= ?""",
-            (route, _latest_feed(db, route), MAX_LEAD)):
+               WHERE v.followed""", _limits(db, route)):
         groups[horizon].append((abs(final - forecast), abs(final - scheduled)))
     result = []
     for horizon, pairs in sorted(groups.items()):
@@ -177,7 +191,8 @@ def status(db, config, now):
                      "so their delays cannot be worked out.")
 
     good, rejected = settled(db, route)
-    lines.append(f"Usable stop delays: {len(good)} ({rejected} left out, last estimate too old)")
+    lines.append(f"Usable stop delays: {len(good)} "
+                 f"({rejected} left out, bus not followed all the way)")
     if good:
         delays = [d for _, d in good]
         lines.append(f"Typical delay: {median(delays) / 60:.1f} min. "

@@ -104,7 +104,7 @@ your own computer.
 | Term | Meaning here |
 |---|---|
 | **Delay** | TfWM's last estimate for a stop, minus the timetabled time. It is not a measured departure. |
-| **Counted** | Only if the estimate was still being updated within 3 minutes of the bus's time. `status` shows how many were left out. |
+| **Counted** | Only if the bus was followed to within 3 minutes of reaching the stop, or of the end of its timetable. `status` shows how many were left out. |
 | **On time** | 1 minute early to 5 minutes 59 seconds late, the [official limits](https://assets.publishing.service.gov.uk/media/5f983abc8fa8f543f3e91424/bus-punctuality-questionnaire-guidance-notes.pdf). |
 | **Typical** | The median: half of buses did better, half did worse. |
 | **Timetable alone** | How far out you would be by assuming every bus is on time. A useful prediction has to beat it. |
@@ -116,7 +116,10 @@ your own computer.
   been recorded.
 - **Bus positions are estimates.** This feed gives times at stops, not locations, so each bus is
   placed on a straight line between its last stop and its next.
-- **Predictions are judged against TfWM's own last estimate**, not an independent record.
+- **Delays of late buses are less exact.** TfWM stops updating a stop at its timetabled time, so
+  a bus 7 minutes late is judged on an estimate made 7 minutes before it came.
+- **Predictions are judged against TfWM's own last estimate**, not an independent record. This
+  makes them look better than they were, most of all for late buses.
 - **It checks every stop except the last.** Official figures use selected timing points, so the
   two are not directly comparable.
 - **Buses that TfWM does not track are missing**, which could make results look better or worse.

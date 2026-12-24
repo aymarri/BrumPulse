@@ -192,6 +192,37 @@ def test_only_buses_that_were_followed_to_the_stop_count(db):
     assert analysis.settled(db, "50") == ([(due, 0)], 1)
 
 
+def follow(db, late, until, day=DAY, first=NINE - 1800):
+    """Record trip T every 30 seconds like the real feed, which drops each stop once the
+    bus has passed it or its timetabled time has gone, whichever is first."""
+    for at in range(ts(day, first), ts(day, until) + 1, 30):
+        feed = new_feed(at)
+        listed = [(seq, stop, ts(day, due) + late) for seq, stop, _, due, _ in SCHEDULE["T"]
+                  if at <= ts(day, due) + min(late, 0)]
+        if listed:
+            add_trip(feed, "T", listed)
+        store.save_poll(db, "50", at, match(feed, now=at), 10)
+
+
+def test_late_buses_count_although_the_feed_drops_their_stops_early(db):
+    follow(db, late=420, until=NINE + 1800)
+    assert sorted(analysis.settled(db, "50")[0]) == [
+        (ts(DAY, NINE), 420), (ts(DAY, NINE + 300), 420)]
+
+
+def test_late_bus_does_not_count_if_recording_stopped_before_it_came(db):
+    follow(db, late=600, until=NINE + 360)       # due at A 09:10 and B 09:15
+    store.save_poll(db, "50", ts(DAY, NINE + 7200), collector.Matched(ts(DAY, NINE + 7200)))
+    assert analysis.settled(db, "50") == ([], 2)
+
+
+def test_accuracy_includes_late_buses(db, monkeypatch):
+    monkeypatch.setattr(analysis, "MIN_HOUR_SAMPLE", 1)
+    follow(db, late=420, until=NINE + 1800)
+    assert [(r["horizon"], r["n"], r["timetable_error"])
+            for r in analysis.accuracy(db, "50")] == [(10, 2, 420), (20, 2, 420), (30, 2, 420)]
+
+
 def test_database_from_first_version_still_works(server, settings, db):
     """Stage 1 databases have no coordinates: collect must fetch them, not fail."""
     client = Client(settings)
