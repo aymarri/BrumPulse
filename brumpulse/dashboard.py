@@ -24,11 +24,12 @@ FILES = {
 SUMMARY_SECONDS = 60
 
 
-def summary(db, route, now):
+def summary(db, config):
+    route = config.route
     first = db.execute("SELECT MIN(ts) FROM polls WHERE route = ?", (route,)).fetchone()[0]
     visits, _ = analysis.settled(db, route)
     delays = [delay for _, delay in visits]
-    due, seen, cancelled = analysis.coverage(db, route, first or now, now)
+    due, seen, cancelled = analysis.coverage(db, route, config.poll_seconds)
     return {
         "route": route, "since": first, "visits": len(visits),
         "needed": analysis.MIN_HOUR_SAMPLE,
@@ -63,7 +64,7 @@ class Server(ThreadingHTTPServer):
         with self._lock:
             if self._summary is None or time.monotonic() - self._summary_at > SUMMARY_SECONDS:
                 with closing(self.open_db()) as db:
-                    self._summary = summary(db, self.config.route, time.time())
+                    self._summary = summary(db, self.config)
                 self._summary_at = time.monotonic()
             return self._summary
 

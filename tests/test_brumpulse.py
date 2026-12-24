@@ -319,6 +319,32 @@ def test_by_hour_uses_local_time_and_hides_thin_hours():
     assert hour["on_time"] == pytest.approx(2 / 3)
 
 
+@pytest.fixture
+def offline_from_nine_to_ten(db):
+    """Recorded 08:59 to 09:01 and 10:00 to 10:02, with one bus due in each stretch,
+    one while offline, and one after recording stopped. Only the 09:00 bus was seen."""
+    with db:
+        db.executemany("INSERT INTO timetabled VALUES ('50', '2026-11-10', ?, ?, 'City')",
+                       [("T", ts(DAY, NINE)), ("offline", ts(DAY, NINE + 1800)),
+                        ("missed", ts(DAY, NINE + 3660)), ("later", ts(DAY, NINE + 7200))])
+    poll(db, ts(DAY, NINE), ts(DAY, NINE + 300))
+    for start in (NINE - 60, NINE + 3600):
+        for at in range(start, start + 121, 30):
+            store.save_poll(db, "50", ts(DAY, at), collector.Matched(ts(DAY, at)))
+    store.save_poll(db, "50", ts(DAY, NINE + 1800), error="TfWM answered HTTP 502")
+
+
+def test_status_counts_only_buses_due_while_recording(db, settings, offline_from_nine_to_ten):
+    text = analysis.status(db, settings, ts(DAY, NINE + 4 * 3600))
+    assert "Timetabled trips due while recording: 2. Seen live: 1 (50%)" in text
+
+
+def test_dashboard_counts_only_buses_due_while_recording(db, settings,
+                                                         offline_from_nine_to_ten):
+    result = dashboard.summary(db, settings)
+    assert (result["trips_due"], result["trips_seen"]) == (2, 1)
+
+
 # --- against the fake server ---
 
 def test_collector_survives_outages_and_logs_them(server, settings, db):

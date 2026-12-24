@@ -243,7 +243,7 @@ function showSummary(s) {
       ? `stop visits since ${new Date(s.since * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short" })}`
       : "stop visits"),
     tile(s.trips_due ? percent(s.trips_seen / s.trips_due) : "\u2013",
-      s.trips_due ? `of timetabled trips seen live (${s.trips_seen} of ${s.trips_due})`
+      s.trips_due ? `of trips seen live while recording (${s.trips_seen} of ${s.trips_due})`
         : "Trips seen live: none due yet"));
 
   const hours = [...s.hours].sort((a, b) => serviceHour(a.hour) - serviceHour(b.hour));

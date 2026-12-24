@@ -100,9 +100,31 @@ def by_weather(db, observations):
             for name, (delays, hours) in groups.items()}
 
 
-def coverage(db, route, since, now):
-    """(trips due, seen live, marked cancelled) between two times."""
-    return db.execute(
+def recorded(db, route, poll_seconds):
+    """[(first, last)] stretches of successful requests. More than three missed polls
+    end a stretch."""
+    times = [r[0] for r in db.execute(
+        "SELECT ts FROM polls WHERE route = ? AND ok = 1 ORDER BY ts", (route,))]
+    if not times:
+        return []
+    limit = max(3 * poll_seconds, 90)
+    breaks = [(a, b) for a, b in zip(times, times[1:]) if b - a > limit]
+    return list(zip([times[0]] + [b for _, b in breaks],
+                    [a for a, _ in breaks] + [times[-1]]))
+
+
+def gaps(db, route, poll_seconds):
+    """[(last before, first after)] for each time recording stopped and started again."""
+    stretches = recorded(db, route, poll_seconds)
+    return [(a, b) for (_, a), (b, _) in zip(stretches, stretches[1:])]
+
+
+def coverage(db, route, poll_seconds):
+    """(trips due, seen live, marked cancelled), for trips due to start while recording.
+
+    Trips due during a gap could not have been seen, so they say nothing about the feed.
+    """
+    counts = [db.execute(
         """SELECT COUNT(*), COALESCE(SUM(EXISTS (
                     SELECT 1 FROM estimates e WHERE e.route = t.route
                     AND e.service_date = t.service_date AND e.trip_id = t.trip_id)), 0),
@@ -110,15 +132,8 @@ def coverage(db, route, since, now):
                     SELECT 1 FROM cancelled c WHERE c.route = t.route
                     AND c.service_date = t.service_date AND c.trip_id = t.trip_id)), 0)
            FROM timetabled t WHERE route = ? AND start_ts BETWEEN ? AND ?""",
-        (route, since, int(now))).fetchone()
-
-
-def gaps(db, route, poll_seconds):
-    """Stretches with no successful request, longer than three missed polls."""
-    times = [r[0] for r in db.execute(
-        "SELECT ts FROM polls WHERE route = ? AND ok = 1 ORDER BY ts", (route,))]
-    limit = max(3 * poll_seconds, 90)
-    return [(a, b) for a, b in zip(times, times[1:]) if b - a > limit]
+        (route, first, last)).fetchone() for first, last in recorded(db, route, poll_seconds)]
+    return tuple(map(sum, zip(*counts))) or (0, 0, 0)
 
 
 def _when(ts):
@@ -151,9 +166,9 @@ def status(db, config, now):
     else:
         lines.append("Gaps: none")
 
-    due, seen, cancelled = coverage(db, route, first, now)
+    due, seen, cancelled = coverage(db, route, config.poll_seconds)
     if due:
-        lines.append(f"Timetabled trips due so far: {due}. Seen live: {seen} "
+        lines.append(f"Timetabled trips due while recording: {due}. Seen live: {seen} "
                      f"({seen / due:.0%}). Marked cancelled: {cancelled}")
     unmatched = db.execute("SELECT unmatched FROM polls WHERE route = ? AND ok = 1 "
                            "ORDER BY id DESC LIMIT 1", (route,)).fetchone()
