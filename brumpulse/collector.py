@@ -1,7 +1,8 @@
-"""Match the live feed to the timetable, and keep doing it until told to stop."""
+"""Match the live feeds to the timetable, and keep doing it until told to stop."""
 import sqlite3
 import time
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
@@ -15,6 +16,8 @@ STOP = gtfs_realtime_pb2.TripUpdate.StopTimeUpdate
 DAY = 24 * 3600
 AUTH_RETRY_SECONDS = 300
 TIMETABLE_RETRY_SECONDS = 3600
+LOCATION_MAX_AGE = 3600  # an older location is from a bus that stopped reporting
+CLOCK_SLACK = 60         # a bus's clock may run a little ahead of TfWM's
 
 
 @dataclass
@@ -101,6 +104,47 @@ def match_feed(feed, route_ids, schedule, now):
     return result
 
 
+@dataclass
+class Located:
+    feed_ts: int
+    rows: list = field(default_factory=list)
+    unmatched: int = 0
+
+    @property
+    def trips(self):
+        return len({row[:2] for row in self.rows})
+
+
+def _is_usable(bus, feed_ts):
+    # The box is Great Britain. It also rejects "not a number", and 0, 0 for no GPS signal.
+    return (49 < bus.position.latitude < 61 and -9 < bus.position.longitude < 2
+            and feed_ts - LOCATION_MAX_AGE < bus.timestamp < feed_ts + CLOCK_SLACK)
+
+
+def match_locations(feed, route_ids, schedule, now):
+    feed_ts = min(int(feed.header.timestamp) or int(now), int(now))
+    result = Located(feed_ts)
+    for entity in feed.entity:
+        if not entity.HasField("vehicle"):
+            continue
+        bus = entity.vehicle
+        stops = schedule.get(bus.trip.trip_id)
+        if stops is None:
+            if bus.trip.route_id in route_ids:
+                result.unmatched += 1
+            continue
+        if not _is_usable(bus, feed_ts):
+            continue
+        day = timetable.nearest_service_date(stops[0][3], bus.timestamp)
+        result.rows.append((
+            day.isoformat(), bus.trip.trip_id, bus.vehicle.id, bus.timestamp,
+            round(bus.position.latitude, 6), round(bus.position.longitude, 6),
+            bus.position.bearing if bus.position.HasField("bearing") else None,
+            bus.current_stop_sequence if bus.HasField("current_stop_sequence") else None,
+            bus.current_status if bus.HasField("current_status") else None))
+    return result
+
+
 def _service_date(found, feed_ts) -> date:
     for _, (seconds, kind, value) in found:
         if kind == "time":
@@ -132,19 +176,38 @@ def refresh_timetable(db, client, config):
     store.save_timetable(db, config.route, config.agency_id, route)
 
 
-def poll_once(db, client, config, route_ids, schedule):
-    now = time.time()
-    try:
-        feed, size = client.trip_updates()
-    except ApiError as error:
-        store.save_poll(db, config.route, now, error=str(error))
-        raise
-    result = match_feed(feed, route_ids, schedule, time.time())
-    store.save_poll(db, config.route, now, result, size)
-    return result
+@dataclass
+class Feed:
+    """One of the two live feeds. Each keeps its own time, so neither can hold up the other."""
+    name: str
+    seconds: int
+    fetch: Callable
+    match: Callable
+    save: Callable
+    describe: Callable
+    due: float = 0  # seconds since the start
+    requests: int = 0
+    failing: bool = False
+
+    def request(self, db, route, route_ids, schedule):
+        now = time.time()
+        try:
+            feed, size = self.fetch()
+        except ApiError as error:
+            self.save(db, route, now, error=str(error))
+            raise
+        result = self.match(feed, route_ids, schedule, time.time())
+        self.save(db, route, now, result, size)
+        return result
+
+    def plan_next(self, started, wait):
+        # After a long hold-up, start afresh instead of catching up in a burst.
+        behind = started - self.due >= self.seconds
+        self.due = (started if behind else self.due) + wait
 
 
 def run(db, client, config, log=print, max_polls=None, sleep=time.sleep):
+    """Record both feeds. `max_polls` limits the requests for predictions."""
     if (not timetable_is_current(db, config) or timetable_due(db, time.time())
             or not store.has_stop_points(db)):
         log("Downloading the timetable. This can take a few minutes.")
@@ -155,35 +218,47 @@ def run(db, client, config, log=print, max_polls=None, sleep=time.sleep):
                 raise  # nothing to compare against, so there is no point starting
             log(f"Timetable not refreshed: {error}. Carrying on with the saved one.")
     route_ids, schedule = store.load_schedule(db)
-    log(f"Collecting route {config.route} every {config.poll_seconds}s "
-        f"({len(schedule)} timetabled trips). Press Ctrl+C to stop.")
+    log(f"Collecting route {config.route}: bus locations every {config.location_seconds}s, "
+        f"predictions every {config.poll_seconds}s ({len(schedule)} timetabled trips). "
+        "Press Ctrl+C to stop.")
 
+    locations = Feed("locations", config.location_seconds, client.vehicle_positions,
+                     match_locations, store.save_locations,
+                     lambda result: f"{len(result.rows)} bus locations")
+    predictions = Feed("predictions", config.poll_seconds, client.trip_updates,
+                       match_feed, store.save_poll,
+                       lambda result: f"{result.trips} trips, {len(result.rows)} stop estimates")
     timetable_retry_at = 0
-    failing = False
-    polls = 0
-    while max_polls is None or polls < max_polls:
-        started = time.monotonic()
-        wait = config.poll_seconds
+    began = time.monotonic()
+    while max_polls is None or predictions.requests < max_polls:
+        # Locations first when both are due: predictions are a far bigger download.
+        feed = min((locations, predictions), key=lambda f: f.due)
+        early = feed.due - (time.monotonic() - began)
+        if early > 0:
+            sleep(early)
+        started = time.monotonic() - began
+        wait = feed.seconds
         try:
-            result = poll_once(db, client, config, route_ids, schedule)
+            result = feed.request(db, config.route, route_ids, schedule)
         except (ApiError, sqlite3.OperationalError) as error:
-            # A locked or full database costs one poll, not the whole run.
+            # A locked or full database costs one request, not the whole run.
             if isinstance(error, AuthError):
-                if polls == 0:
+                if feed is predictions and not feed.requests:
                     raise  # a wrong key at the start needs fixing, not retrying
                 wait = max(wait, AUTH_RETRY_SECONDS)
-            if not failing:
-                log(f"{_clock()} Request failed: {error}. Will keep trying.")
-            failing = True
+            if not feed.failing:
+                log(f"{_clock()} Request failed for {feed.name}: {error}. Will keep trying.")
+            feed.failing = True
         else:
-            if failing:
-                log(f"{_clock()} Back to normal.")
-            failing = False
+            if feed.failing:
+                log(f"{_clock()} Back to normal for {feed.name}.")
+            feed.failing = False
             # One line per request: silence looks the same as a freeze.
-            log(f"{_clock()} {result.trips} trips, {len(result.rows)} stop estimates"
+            log(f"{_clock()} {feed.describe(result)}"
                 + (f", {result.unmatched} trips not in timetable"
                    if result.unmatched else ""))
-        polls += 1
+        feed.requests += 1
+        feed.plan_next(started, wait)
 
         now = time.time()
         if timetable_due(db, now) and now >= timetable_retry_at:
@@ -194,8 +269,6 @@ def run(db, client, config, log=print, max_polls=None, sleep=time.sleep):
             except (ApiError, timetable.TimetableError, sqlite3.OperationalError) as error:
                 timetable_retry_at = now + TIMETABLE_RETRY_SECONDS
                 log(f"{_clock()} Timetable not refreshed: {error}. Trying again in an hour.")
-        if max_polls is None or polls < max_polls:
-            sleep(max(0, wait - (time.monotonic() - started)))
 
 
 def _clock():

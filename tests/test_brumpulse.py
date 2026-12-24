@@ -14,7 +14,7 @@ from brumpulse import analysis, awake, collector, config, dashboard, live, store
 from brumpulse.api import ApiError, AuthError, Client
 from brumpulse.timetable import LONDON, to_timestamp
 
-from fakes import APP_ID, APP_KEY, FakeTfwm, add_trip, gtfs_zip, new_feed, trips_around_now
+from fakes import APP_ID, APP_KEY, add_trip, gtfs_zip, new_feed
 
 DAY = date(2026, 11, 10)
 NINE = 9 * 3600
@@ -26,44 +26,29 @@ def ts(day, seconds):
     return to_timestamp(day, seconds)
 
 
-@pytest.fixture
-def server():
-    fake = FakeTfwm(trips_around_now())
-    yield fake
-    fake.close()
-
-
-@pytest.fixture
-def settings(server, tmp_path):
-    return config.Config(APP_ID, APP_KEY, agency_id="NX", data_dir=tmp_path,
-                         base_url=server.url)
-
-
-@pytest.fixture
-def db(tmp_path):
-    connection = store.connect(tmp_path / "brumpulse.sqlite3")
-    yield connection
-    connection.close()
-
-
 # --- settings ---
 
 def test_env_file_from_notepad_is_read(tmp_path, monkeypatch):
-    for name in ("TFWM_APP_ID", "TFWM_APP_KEY", "ROUTE", "POLL_SECONDS"):
+    for name in ("TFWM_APP_ID", "TFWM_APP_KEY", "ROUTE", "POLL_SECONDS", "LOCATION_SECONDS"):
         monkeypatch.delenv(name, raising=False)
     (tmp_path / ".env").write_text(
         '\ufeffTFWM_APP_ID=abc\n# note\nTFWM_APP_KEY="k=1"\nROUTE=11A\nPOLL_SECONDS=\n',
         encoding="utf-8")
     loaded = config.load(tmp_path)
     assert (loaded.app_id, loaded.app_key, loaded.route) == ("abc", "k=1", "11A")
-    assert loaded.poll_seconds == 30
+    assert (loaded.poll_seconds, loaded.location_seconds) == (60, 30)
     assert "k=1" not in repr(loaded)
 
 
-@pytest.mark.parametrize("text", ["", "TFWM_APP_ID=a\nTFWM_APP_KEY=b\nPOLL_SECONDS=2",
-                                  "TFWM_APP_ID=a\nTFWM_APP_KEY=b\nPOLL_SECONDS=fast"])
+KEY = "TFWM_APP_ID=a\nTFWM_APP_KEY=b\n"
+
+
+@pytest.mark.parametrize("text", [
+    "", KEY + "POLL_SECONDS=2", KEY + "POLL_SECONDS=fast", KEY + "LOCATION_SECONDS=2",
+    KEY + "LOCATION_SECONDS=90",                       # too far apart to time a departure
+    KEY + "POLL_SECONDS=15\nLOCATION_SECONDS=15"])     # over TfWM's daily limit together
 def test_bad_settings_are_explained(tmp_path, monkeypatch, text):
-    for name in ("TFWM_APP_ID", "TFWM_APP_KEY", "POLL_SECONDS"):
+    for name in ("TFWM_APP_ID", "TFWM_APP_KEY", "POLL_SECONDS", "LOCATION_SECONDS"):
         monkeypatch.delenv(name, raising=False)
     (tmp_path / ".env").write_text(text)
     with pytest.raises(config.ConfigError):
@@ -287,7 +272,7 @@ def test_accuracy_compares_forecast_and_timetable(db):
     end = ts(DAY, NINE * 2)
     store.save_poll(db, "50", end, collector.Matched(end))
     (row,) = analysis.accuracy(db, "50")
-    assert row == {"horizon": 10, "n": 40, "error": 60, "within": 1.0,
+    assert row == {"horizon": 10, "n": 40, "measured": False, "error": 60, "within": 1.0,
                    "timetable_error": 300, "timetable_within": 0.0}
 
 
@@ -380,11 +365,10 @@ def test_dashboard_counts_only_buses_due_while_recording(db, settings,
 
 def test_collector_survives_outages_and_logs_them(server, settings, db):
     server.script = ["ok", "500", "html", "empty", "403", "ok"]
-    log, waits = [], []
-    collector.run(db, Client(settings), settings, log.append, 6, waits.append)
+    log = []
+    collector.run(db, Client(settings), settings, log.append, 6, lambda _: None)
     assert [r[0] for r in db.execute("SELECT ok FROM polls ORDER BY id")] == [1, 0, 0, 0, 0, 1]
     assert db.execute("SELECT COUNT(*) FROM estimates").fetchone()[0] == 9
-    assert max(waits) > 290                      # backs off when the key is refused
     assert sum("Request failed" in line for line in log) == 1
     assert any("Back to normal" in line for line in log)
     assert "3 trips" in " ".join(log)

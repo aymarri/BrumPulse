@@ -75,6 +75,7 @@ th:first-child, td:first-child { text-align: left; }
   border-radius: 12px; font: 600 12px/1 system-ui, "Segoe UI", sans-serif;
   box-shadow: 0 1px 4px rgb(0 0 0 / .3); }
 .bus .dot { margin: 0; }
+.bus.estimated { opacity: .55; }
 #tip { position: fixed; z-index: 10; pointer-events: none; background: var(--surface);
   color: var(--ink); border: 1px solid var(--axis); border-radius: 6px; padding: 7px 10px;
   font-size: 13px; white-space: pre-line; box-shadow: 0 2px 8px rgb(0 0 0 / .2); }

@@ -1,4 +1,4 @@
-"""Turn stored estimates into a status report and a chart."""
+"""Turn what was recorded into a status report and a chart."""
 from collections import defaultdict
 from datetime import datetime
 from statistics import median, quantiles
@@ -11,9 +11,11 @@ LATE_LIMIT = 360
 # How long before it was needed an estimate, or the bus itself, may have been last seen.
 # Longer means the bus dropped out of the feed, or we were offline, and it is a guess.
 MAX_LEAD = 180
-# TfWM drops a stop once the bus has passed it or its timetabled time has gone, whichever
-# is first. So a late bus's last estimate is as old as the bus is late. It still counts,
-# as long as the bus was followed until it came, or until its last stop was dropped.
+# When each bus left each stop. Best is `departures`, worked out from its locations. The
+# backup is TfWM's last estimate. TfWM drops a stop once the bus has passed it or its
+# timetabled time has gone, whichever is first. So a late bus's last estimate is as old as
+# the bus is late. It still counts, as long as the bus was followed until it came, or until
+# its last stop was dropped.
 VISITS = """
     WITH tracked AS (
         SELECT *, MAX(last_seen_ts) OVER trip AS bus_seen_ts,
@@ -21,9 +23,17 @@ VISITS = """
         FROM estimates WHERE route = :route
         WINDOW trip AS (PARTITION BY service_date, trip_id)),
     visits AS (
-        SELECT *, MIN(estimated_ts, scheduled_ts) - last_seen_ts <= :lead
-                  AND MIN(estimated_ts, trip_end_ts) - bus_seen_ts <= :lead AS followed
-        FROM tracked WHERE is_last = 0 AND estimated_ts <= :latest)
+        SELECT route, service_date, trip_id, stop_sequence, scheduled_ts,
+               left_ts, 1 AS measured, 1 AS followed
+        FROM departures WHERE route = :route
+        UNION ALL
+        SELECT route, service_date, trip_id, stop_sequence, scheduled_ts, estimated_ts, 0,
+               MIN(estimated_ts, scheduled_ts) - last_seen_ts <= :lead
+               AND MIN(estimated_ts, trip_end_ts) - bus_seen_ts <= :lead
+        FROM tracked t WHERE is_last = 0 AND estimated_ts <= :latest AND NOT EXISTS (
+            SELECT 1 FROM departures d WHERE d.route = t.route
+            AND d.service_date = t.service_date AND d.trip_id = t.trip_id
+            AND d.stop_sequence = t.stop_sequence))
 """
 MIN_HOUR_SAMPLE = 30
 
@@ -37,13 +47,13 @@ WET_MM = 0.2
 CLOSE = 120  # a forecast within 2 minutes counts as close
 
 
-def _latest_feed(db, route):
-    return db.execute("SELECT MAX(feed_ts) FROM polls WHERE route = ? AND ok = 1",
+def latest_feed(db, route, feed="polls"):
+    return db.execute(f"SELECT MAX(feed_ts) FROM {feed} WHERE route = ? AND ok = 1",
                       (route,)).fetchone()[0] or 0
 
 
 def _limits(db, route):
-    return {"route": route, "latest": _latest_feed(db, route), "lead": MAX_LEAD}
+    return {"route": route, "latest": latest_feed(db, route), "lead": MAX_LEAD}
 
 
 def settled(db, route):
@@ -52,10 +62,15 @@ def settled(db, route):
     Final stops are left out: arriving early at the end of the line is not a fault.
     """
     rows = db.execute(
-        VISITS + "SELECT scheduled_ts, estimated_ts - scheduled_ts, followed FROM visits",
+        VISITS + "SELECT scheduled_ts, left_ts - scheduled_ts, followed FROM visits",
         _limits(db, route)).fetchall()
     good = [(scheduled, delay) for scheduled, delay, followed in rows if followed]
     return good, len(rows) - len(good)
+
+
+def timed(db, route):
+    """How many of the delays from `settled` come from bus locations."""
+    return db.execute("SELECT COUNT(*) FROM departures WHERE route = ?", (route,)).fetchone()[0]
 
 
 def by_hour(observations):
@@ -76,22 +91,28 @@ def by_hour(observations):
 def accuracy(db, route):
     """How close TfWM's forecasts came, next to simply trusting the timetable.
 
-    The truth here is TfWM's own last estimate, under the same rules as `settled`.
+    They are judged against when the bus left, from its locations. Until there are enough of
+    those, TfWM's own last estimate has to do. The two are never mixed, because marking
+    TfWM against itself makes it look better.
     """
-    groups = defaultdict(list)
-    for horizon, forecast, final, scheduled in db.execute(
-            VISITS + """SELECT f.horizon, f.estimated_ts, v.estimated_ts, v.scheduled_ts
+    groups = {1: defaultdict(list), 0: defaultdict(list)}
+    for measured, horizon, forecast, final, scheduled in db.execute(
+            VISITS + """SELECT v.measured, f.horizon, f.estimated_ts, v.left_ts, v.scheduled_ts
                FROM visits v JOIN forecasts f USING
                    (route, service_date, trip_id, stop_sequence)
                WHERE v.followed""", _limits(db, route)):
-        groups[horizon].append((abs(final - forecast), abs(final - scheduled)))
+        groups[measured][horizon].append((abs(final - forecast), abs(final - scheduled)))
+    return _score(groups[1], True) or _score(groups[0], False)
+
+
+def _score(groups, measured):
     result = []
     for horizon, pairs in sorted(groups.items()):
         if len(pairs) < MIN_HOUR_SAMPLE:
             continue
         forecast, table = zip(*pairs)
         result.append({
-            "horizon": horizon, "n": len(pairs),
+            "horizon": horizon, "n": len(pairs), "measured": measured,
             "error": median(forecast), "within": sum(e <= CLOSE for e in forecast) / len(pairs),
             "timetable_error": median(table),
             "timetable_within": sum(e <= CLOSE for e in table) / len(pairs)})
@@ -114,11 +135,11 @@ def by_weather(db, observations):
             for name, (delays, hours) in groups.items()}
 
 
-def recorded(db, route, poll_seconds):
-    """[(first, last)] stretches of successful requests. More than three missed polls
-    end a stretch."""
+def recorded(db, route, poll_seconds, feed="polls"):
+    """[(first, last)] stretches of successful requests to one feed. Over three times the
+    usual wait ends a stretch."""
     times = [r[0] for r in db.execute(
-        "SELECT ts FROM polls WHERE route = ? AND ok = 1 ORDER BY ts", (route,))]
+        f"SELECT ts FROM {feed} WHERE route = ? AND ok = 1 ORDER BY ts", (route,))]
     if not times:
         return []
     limit = max(3 * poll_seconds, 90)
@@ -127,9 +148,9 @@ def recorded(db, route, poll_seconds):
                     [a for a, _ in breaks] + [times[-1]]))
 
 
-def gaps(db, route, poll_seconds):
+def gaps(db, route, poll_seconds, feed="polls"):
     """[(last before, first after)] for each time recording stopped and started again."""
-    stretches = recorded(db, route, poll_seconds)
+    stretches = recorded(db, route, poll_seconds, feed)
     return [(a, b) for (_, a), (b, _) in zip(stretches, stretches[1:])]
 
 
@@ -141,7 +162,10 @@ def coverage(db, route, poll_seconds):
     counts = [db.execute(
         """SELECT COUNT(*), COALESCE(SUM(EXISTS (
                     SELECT 1 FROM estimates e WHERE e.route = t.route
-                    AND e.service_date = t.service_date AND e.trip_id = t.trip_id)), 0),
+                    AND e.service_date = t.service_date AND e.trip_id = t.trip_id)
+                  OR EXISTS (
+                    SELECT 1 FROM locations l WHERE l.route = t.route
+                    AND l.service_date = t.service_date AND l.trip_id = t.trip_id)), 0),
                   COALESCE(SUM(EXISTS (
                     SELECT 1 FROM cancelled c WHERE c.route = t.route
                     AND c.service_date = t.service_date AND c.trip_id = t.trip_id)), 0)
@@ -154,31 +178,37 @@ def _when(ts):
     return datetime.fromtimestamp(ts, LONDON).strftime("%a %d %b %H:%M")
 
 
-def status(db, config, now):
-    route = config.route
-    total, ok, first, size, feed_ts = db.execute(
-        "SELECT COUNT(*), SUM(ok), MIN(ts), SUM(bytes), MAX(feed_ts) FROM polls "
-        "WHERE route = ?", (route,)).fetchone()
+def _feed_status(db, route, name, feed, seconds, now):
+    total, ok, size, feed_ts = db.execute(
+        f"SELECT COUNT(*), SUM(ok), SUM(bytes), MAX(feed_ts) FROM {feed} WHERE route = ?",
+        (route,)).fetchone()
     if not total:
-        return f"Nothing collected for route {route} yet. Run: python -m brumpulse collect"
-    lines = [f"Route {route}, collecting since {_when(first)}",
-             f"Requests: {ok} worked, {total - ok} failed, {size / 1e9:.2f} GB received"]
-    if feed_ts:
-        minutes = (now - feed_ts) / 60
-        lines.append(f"Newest live data: {_when(feed_ts)} ({minutes:.0f} min ago)")
+        return [f"{name}: none recorded yet"]
+    lines = [f"{name}: {ok} worked, {total - ok} failed, {size / 1e9:.2f} GB received"
+             + (f", newest {_when(feed_ts)} ({(now - feed_ts) / 60:.0f} min ago)"
+                if feed_ts else "")]
     for error, count in db.execute(
-            "SELECT error, COUNT(*) FROM polls WHERE route = ? AND ok = 0 "
+            f"SELECT error, COUNT(*) FROM {feed} WHERE route = ? AND ok = 0 "
             "GROUP BY error ORDER BY 2 DESC LIMIT 3", (route,)):
         lines.append(f"  {count} x {error}")
+    found = gaps(db, route, seconds, feed)
+    if not found:
+        return lines + [f"Gaps in {name.lower()}: none"]
+    lines.append(f"Gaps in {name.lower()}: {len(found)}, "
+                 f"{sum(b - a for a, b in found) / 3600:.1f} hours in total. Longest:")
+    return lines + [f"  {_when(a)} to {_when(b)}"
+                    for a, b in sorted(found, key=lambda g: g[0] - g[1])[:3]]
 
-    found = gaps(db, route, config.poll_seconds)
-    if found:
-        lines.append(f"Gaps: {len(found)}, {sum(b - a for a, b in found) / 3600:.1f} hours "
-                     "in total. Longest:")
-        for a, b in sorted(found, key=lambda g: g[0] - g[1])[:3]:
-            lines.append(f"  {_when(a)} to {_when(b)}")
-    else:
-        lines.append("Gaps: none")
+
+def status(db, config, now):
+    route = config.route
+    first = min((ts for feed in ("polls", "location_polls") for ts, in db.execute(
+        f"SELECT MIN(ts) FROM {feed} WHERE route = ?", (route,)) if ts), default=None)
+    if first is None:
+        return f"Nothing collected for route {route} yet. Run: python -m brumpulse collect"
+    lines = [f"Route {route}, collecting since {_when(first)}"]
+    lines += _feed_status(db, route, "Predictions", "polls", config.poll_seconds, now)
+    lines += _feed_status(db, route, "Locations", "location_polls", config.location_seconds, now)
 
     due, seen, cancelled = coverage(db, route, config.poll_seconds)
     if due:
@@ -191,8 +221,10 @@ def status(db, config, now):
                      "so their delays cannot be worked out.")
 
     good, rejected = settled(db, route)
-    lines.append(f"Usable stop delays: {len(good)} "
-                 f"({rejected} left out, bus not followed all the way)")
+    measured = timed(db, route)
+    lines.append(f"Usable stop delays: {len(good)} ({measured} timed from bus locations, "
+                 f"{len(good) - measured} from TfWM's last estimate). "
+                 f"Left out, bus not followed all the way: {rejected}")
     if good:
         delays = [d for _, d in good]
         lines.append(f"Typical delay: {median(delays) / 60:.1f} min. "
@@ -270,7 +302,8 @@ def chart(db, route, path):
              fontsize=15, weight="bold", color=INK)
     fig.text(0.06, 0.925, f"{dates}. {len(good):,} stop visits.", fontsize=9.5, color=MUTED)
     fig.text(0.06, 0.018,
-             "Delays are TfWM's last estimate for each stop, not measured departures. "
+             f"{timed(db, route) / len(good):.0%} timed from bus locations, the rest from "
+             "TfWM's last estimate for the stop. "
              f"Hours with under {MIN_HOUR_SAMPLE} visits are hidden.",
              fontsize=8, color=MUTED)
     fig.subplots_adjust(left=0.06, right=0.98, top=0.865, bottom=0.10, hspace=0.24)

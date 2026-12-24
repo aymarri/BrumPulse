@@ -77,7 +77,7 @@ async function drawRoute() {
 }
 
 function busIcon(bus) {
-  const label = el("div", { className: "bus" },
+  const label = el("div", { className: bus.seen_ts ? "bus" : "bus estimated" },
     el("i", { className: `dot ${bus.state}` }), shortLateness(bus.delay));
   label.style.width = "46px";
   label.style.height = "24px";
@@ -85,7 +85,8 @@ function busIcon(bus) {
 }
 
 function describe(bus) {
-  return `${lateness(bus.delay)}, towards ${bus.towards}\nNext: ${bus.next_stop} at ${clock(bus.next_ts)}`;
+  return `${lateness(bus.delay)}, towards ${bus.towards}\nNext: ${bus.next_stop} at ${clock(bus.next_ts)}\n`
+    + (bus.seen_ts ? `Seen here at ${clock(bus.seen_ts)}` : "Position estimated");
 }
 
 function showBuses(live) {
@@ -100,7 +101,7 @@ function showBuses(live) {
     }
     marker.setLatLng([bus.lat, bus.lon]).setIcon(busIcon(bus));
     const text = el("span", { textContent: describe(bus) });
-    text.style.whiteSpace = "pre-line";
+    text.style.whiteSpace = "pre";
     marker.setTooltipContent(text);
   }
   for (const [id, marker] of markers) {
@@ -261,6 +262,12 @@ function showSummary(s) {
     }
   }
 
+  $("basis").textContent = s.visits
+    ? `Delays: ${percent(s.timed / s.visits)} timed from bus locations, the rest from TfWM's last estimate for the stop.`
+    : "Delays are timed from bus locations, or from TfWM's last estimate for the stop.";
+  $("truth").textContent = !s.accuracy.length ? "" : s.accuracy[0].measured
+    ? "Judged against when each bus left, from its locations."
+    : "Judged against TfWM's own last estimate, which makes them look better.";
   $("accuracy").replaceChildren(s.accuracy.length
     ? table(["Made", "Forecasts", "TfWM forecast", "Timetable alone"], s.accuracy.map((a) => [
       `${a.horizon} min ahead`, a.n.toLocaleString("en-GB"),

@@ -40,8 +40,15 @@ class Client:
         return response
 
     def trip_updates(self):
-        """Return (FeedMessage, size in bytes) for the whole network."""
-        content = self._get("/gtfs/trip_updates", timeout=(10, 30)).content
+        """Predicted times at stops: (FeedMessage, size in bytes) for the whole network."""
+        return self._feed("/gtfs/trip_updates")
+
+    def vehicle_positions(self):
+        """Where every bus is: (FeedMessage, size in bytes) for the whole network."""
+        return self._feed("/gtfs/vehicle_positions")
+
+    def _feed(self, path):
+        content = self._get(path, timeout=(10, 30)).content
         feed = gtfs_realtime_pb2.FeedMessage()
         try:
             feed.ParseFromString(content)

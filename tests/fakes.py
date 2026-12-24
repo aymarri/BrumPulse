@@ -12,6 +12,7 @@ from google.transit import gtfs_realtime_pb2
 from brumpulse.timetable import LONDON
 
 APP_ID, APP_KEY = "test-id", "SECRET-KEY-123"
+PLACES = {"A": (52.40, -1.90), "B": (52.42, -1.88), "C": (52.44, -1.90)}
 
 
 def hms(seconds):
@@ -31,8 +32,9 @@ def gtfs_zip(trips, start="20200101", end="20401231"):
                                     for t, stops in trips.items()
                                     for i, (stop, s) in enumerate(stops, 1))
                           + "other,08:00:00,08:00:00,A,1\n",
-        "stops.txt": "stop_id,stop_name,stop_lat,stop_lon\nA,Alpha,52.40,-1.90\n"
-                     "B,Beta,52.42,-1.88\nC,Gamma,52.44,-1.90\n",
+        "stops.txt": "stop_id,stop_name,stop_lat,stop_lon\n"
+                     + "".join(f"{stop},{name},{lat},{lon}\n" for (stop, (lat, lon)), name
+                               in zip(PLACES.items(), ("Alpha", "Beta", "Gamma"))),
         "calendar.txt": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
                         f"sunday,start_date,end_date\nALL,1,1,1,1,1,1,1,{start},{end}\n",
     }
@@ -63,6 +65,28 @@ def add_trip(feed, trip_id, updates, route_id="R50"):
     return entity.trip_update
 
 
+def add_bus(feed, trip_id, ts, lat, lon, route_id="R50", vehicle="V1"):
+    bus = feed.entity.add(id=f"{trip_id}-{len(feed.entity)}").vehicle
+    bus.trip.trip_id, bus.trip.route_id = trip_id, route_id
+    bus.position.latitude, bus.position.longitude, bus.position.bearing = lat, lon, 90
+    bus.timestamp, bus.vehicle.id = int(ts), vehicle
+    bus.current_stop_sequence, bus.current_status = 2, 2
+    return bus
+
+
+def drive(path, at):
+    """(lat, lon) at this moment, for a bus with path [(reached, left, lat, lon)]."""
+    if at <= path[0][1]:
+        return path[0][2:]
+    for (_, left, lat1, lon1), (reached, leaves, lat2, lon2) in zip(path, path[1:]):
+        if at < reached:
+            done = (at - left) / (reached - left)
+            return lat1 + (lat2 - lat1) * done, lon1 + (lon2 - lon1) * done
+        if at <= leaves:
+            return lat2, lon2
+    return path[-1][2:]
+
+
 def trips_around_now():
     """Three trips, one of them under way, timed around the current minute."""
     now = datetime.now(LONDON)
@@ -74,10 +98,11 @@ def trips_around_now():
 
 
 class FakeTfwm:
-    """`script` holds one answer per live request: "ok", "500", "403", "html" or "empty"."""
+    """`script` holds one answer per predictions request: "ok", "500", "403", "html" or
+    "empty". `location_script` does the same for bus locations."""
 
     def __init__(self, trips, delay=120):
-        self.trips, self.delay, self.script, self.live_requests = trips, delay, [], 0
+        self.trips, self.delay, self.script, self.location_script = trips, delay, [], []
         self.weather_status, self.weather_body, self.weather_query = 200, b"{}", None
         outer = self
 
@@ -95,15 +120,17 @@ class FakeTfwm:
                     return self.reply(403, b"Authentication failed")
                 if url.path == "/gtfs/tfwm_gtfs.zip":
                     return self.reply(200, gtfs_zip(outer.trips))
-                if url.path != "/gtfs/trip_updates":
+                feeds = {"/gtfs/trip_updates": (outer.script, outer.live),
+                         "/gtfs/vehicle_positions": (outer.location_script, outer.locations)}
+                if url.path not in feeds:
                     return self.reply(404, b"")
-                outer.live_requests += 1
-                mode = outer.script.pop(0) if outer.script else "ok"
+                script, answer = feeds[url.path]
+                mode = script.pop(0) if script else "ok"
                 if mode.isdigit():
                     return self.reply(int(mode), b"broken")
                 if mode in ("html", "empty"):
                     return self.reply(200, b"<html>sorry</html>" if mode == "html" else b"")
-                self.reply(200, outer.live())
+                self.reply(200, answer())
 
             def reply(self, code, body):
                 self.send_response(code)
@@ -122,6 +149,18 @@ class FakeTfwm:
             day = nearest_service_date(stops[0][1], time.time())
             add_trip(feed, trip, [(i, stop, to_timestamp(day, s) + self.delay)
                                   for i, (stop, s) in enumerate(stops, 1)])
+        return feed.SerializeToString()
+
+    def locations(self):
+        """Every bus 20 seconds ago, on time to the second for the delay it is running with."""
+        from brumpulse.timetable import nearest_service_date, to_timestamp
+        seen = int(time.time()) - 20
+        feed = new_feed(time.time())
+        for trip, stops in self.trips.items():
+            day = nearest_service_date(stops[0][1], seen)
+            times = [to_timestamp(day, s) + self.delay for _, s in stops]
+            add_bus(feed, trip, seen, *drive(
+                [(t, t, *PLACES[stop]) for t, (stop, _) in zip(times, stops)], seen))
         return feed.SerializeToString()
 
     def close(self):

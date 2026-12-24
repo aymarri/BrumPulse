@@ -21,8 +21,10 @@ the official definition of "on time".
 
 ## What it does
 
-- **Records** every bus on the route every 30 seconds, and logs its own gaps and failures.
-- **Maps** where the buses are now and how late each one is.
+- **Records** where every bus on the route is every 30 seconds, and TfWM's predictions every
+  minute. It logs its own gaps and failures.
+- **Times** each bus as it leaves each stop, from its locations.
+- **Maps** where the buses are and how late each one is.
 - **Charts** the typical delay and share on time for each hour of the day.
 - **Tests TfWM's predictions** made 10, 20 and 30 minutes ahead against what happened.
 - **Adds the weather**, to compare rainy and dry hours.
@@ -31,7 +33,8 @@ the official definition of "on time".
 
 ```mermaid
 flowchart LR
-    live[TfWM live feed] -->|every 30 seconds| collect
+    locations[TfWM bus locations] -->|every 30 seconds| collect
+    predictions[TfWM predictions] -->|every 60 seconds| collect
     timetable[TfWM timetable] -->|daily| collect
     collect[collect: match buses<br>to the timetable] --> db[(SQLite)]
     meteo[Open-Meteo] -->|weather| db
@@ -82,9 +85,9 @@ Run each one as `.venv\Scripts\python -m brumpulse <command>`.
 | `routes 50` | Checks the key and lists who runs route 50 |
 | `collect` | Records until you press Ctrl+C |
 | `dashboard` | Opens the live map and charts in your browser |
-| `status` | Shows progress, failures and gaps |
+| `status` | Shows progress, failures and gaps for each feed, and how the delays were measured |
 | `weather` | Fetches the weather for the days collected, up to 90 days back |
-| `accuracy` | Compares TfWM's predictions with what happened |
+| `accuracy` | Compares TfWM's predictions with when each bus left |
 | `chart` | Saves the hourly chart to `data/delays.png` |
 
 Leave `collect` running and use the others in a second window. The dashboard is only visible on
@@ -95,16 +98,21 @@ your own computer.
 - `collect` keeps Windows from going to sleep by itself, but closing a laptop's lid or a restart
   for updates still stops it. Plug it in and pause updates.
 - Stopping is safe. Run `collect` again and it carries on; the time off is logged as a gap.
-- The feed covers the whole region, so each download may be a few megabytes. Record for an
-  hour in the daytime and check "GB received" in `status` first. Raise `POLL_SECONDS` in `.env`
-  if it is too much.
+- Both feeds cover the whole region. In the daytime a predictions download is about 2.5 MB and a
+  locations download about 0.14 MB, so a week comes to about 28 GB at most. Record for an hour
+  and check "GB received" in `status` first. If it is too much, raise `POLL_SECONDS` in `.env`, but
+  not above 90, so that one failed download never loses a prediction.
+- If you made `.env` before locations were added, it may still say `POLL_SECONDS=30`. Change it
+  to 60, or a week will be 50 GB or more.
 
 ## How delays are measured
 
 | Term | Meaning here |
 |---|---|
-| **Delay** | TfWM's last estimate for a stop, minus the timetabled time. It is not a measured departure. |
-| **Counted** | Only if the bus was followed to within 3 minutes of reaching the stop, or of the end of its timetable. `status` shows how many were left out. |
+| **Delay** | When the bus left the stop, minus the timetabled time. |
+| **Left the stop** | Worked out from the bus's locations either side of the stop, if they are at most 2 minutes apart. A bus within 30 metres is still at the stop. |
+| **Backup** | If there are no such locations, TfWM's last estimate for the stop. It counts only if the bus was followed to within 3 minutes of reaching the stop, or of the end of its timetable. `status` shows how many delays used it, and how many were left out. |
+| **Prediction error** | TfWM's prediction, minus when the bus left. Backup times are not used, except for recordings with too few locations, and then `accuracy` says so. |
 | **On time** | 1 minute early to 5 minutes 59 seconds late, the [official limits](https://assets.publishing.service.gov.uk/media/5f983abc8fa8f543f3e91424/bus-punctuality-questionnaire-guidance-notes.pdf). |
 | **Typical** | The median: half of buses did better, half did worse. |
 | **Timetable alone** | How far out you would be by assuming every bus is on time. A useful prediction has to beat it. |
@@ -114,12 +122,16 @@ your own computer.
 
 - **There are no findings yet.** The program works on the live feed, but a full week has not
   been recorded.
-- **Bus positions are estimates.** This feed gives times at stops, not locations, so each bus is
-  placed on a straight line between its last stop and its next.
-- **Delays of late buses are less exact.** TfWM stops updating a stop at its timetabled time, so
-  a bus 7 minutes late is judged on an estimate made 7 minutes before it came.
-- **Predictions are judged against TfWM's own last estimate**, not an independent record. This
-  makes them look better than they were, most of all for late buses.
+- **Departure times are not exact.** Locations come every 20 to 30 seconds. A bus that stood at a
+  stop is timed from where it was last seen standing, so it may be up to half a minute early.
+- **The route is drawn as straight lines between stops.** A bus over 150 metres from them, on a
+  diversion for example, is not timed.
+- **The map is a little behind.** Locations were about 45 seconds old when they reached us in a
+  short check. A bus with none in the last 3 minutes is placed by TfWM's predictions, and faded.
+- **Backup delays are less exact for late buses.** TfWM stops updating a stop at its timetabled
+  time, so a bus 7 minutes late is judged on an estimate made 7 minutes before it came.
+- **Location recording is new.** It has been tested with simulated buses and a one-minute check of
+  the live feed, not yet with a full day.
 - **It checks every stop except the last.** Official figures use selected timing points, so the
   two are not directly comparable.
 - **Buses that TfWM does not track are missing**, which could make results look better or worse.
@@ -148,10 +160,11 @@ push.
 | File | Job |
 |---|---|
 | `collector.py` | Matches live buses to the timetable and keeps recording through failures |
+| `tracking.py` | Works out when a bus left each stop from its locations |
 | `timetable.py`, `api.py`, `weather.py` | Read the outside data |
 | `store.py` | Database tables and writes |
 | `analysis.py` | Delays, accuracy, weather comparison and status |
-| `live.py`, `dashboard.py`, `web/` | Bus positions and the web page |
+| `live.py`, `dashboard.py`, `web/` | Where the buses are now, and the web page |
 
 ## Licence
 

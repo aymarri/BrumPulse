@@ -32,6 +32,7 @@ def summary(db, config):
     due, seen, cancelled = analysis.coverage(db, route, config.poll_seconds)
     return {
         "route": route, "since": first, "visits": len(visits),
+        "timed": analysis.timed(db, route),
         "needed": analysis.MIN_HOUR_SAMPLE,
         "on_time": sum(map(analysis.is_on_time, delays)) / len(delays) if delays else None,
         "median": median(delays) if delays else None,

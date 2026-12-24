@@ -3,7 +3,7 @@ import sqlite3
 import time
 from datetime import timedelta
 
-from . import timetable
+from . import timetable, tracking
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -42,6 +42,29 @@ CREATE TABLE IF NOT EXISTS cancelled (
     PRIMARY KEY (route, service_date, trip_id)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS polls (
+    id INTEGER PRIMARY KEY, ts INTEGER, route TEXT, ok INTEGER, error TEXT,
+    feed_ts INTEGER, bytes INTEGER, trips INTEGER, unmatched INTEGER
+);
+-- Raw locations, and the timetable they were recorded under, are kept so that departures
+-- can be worked out again if the method improves.
+CREATE TABLE IF NOT EXISTS locations (
+    route TEXT, service_date TEXT, trip_id TEXT, vehicle TEXT,
+    ts INTEGER,  -- when the bus was there, not when we asked
+    lat REAL, lon REAL, bearing REAL,
+    stop_sequence INTEGER, status INTEGER,  -- as TfWM gives them, not used yet
+    PRIMARY KEY (route, service_date, trip_id, vehicle, ts)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS trip_stops (
+    route TEXT, service_date TEXT, trip_id TEXT, stop_sequence INTEGER,
+    stop_id TEXT, arrive_ts INTEGER, depart_ts INTEGER, lat REAL, lon REAL,
+    PRIMARY KEY (route, service_date, trip_id, stop_sequence)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS departures (  -- worked out from locations
+    route TEXT, service_date TEXT, trip_id TEXT, stop_sequence INTEGER,
+    scheduled_ts INTEGER, left_ts INTEGER,
+    PRIMARY KEY (route, service_date, trip_id, stop_sequence)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS location_polls (
     id INTEGER PRIMARY KEY, ts INTEGER, route TEXT, ok INTEGER, error TEXT,
     feed_ts INTEGER, bytes INTEGER, trips INTEGER, unmatched INTEGER
 );
@@ -141,9 +164,63 @@ def save_poll(db, route, ts, result=None, size=0, error=None):
                            _at_horizons(route, result))
             db.executemany("INSERT OR IGNORE INTO cancelled VALUES (?,?,?,?)",
                            [(route, *row, result.feed_ts) for row in result.cancelled])
-        db.execute(
-            "INSERT INTO polls (ts, route, ok, error, feed_ts, bytes, trips, unmatched) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            (int(ts), route, int(error is None), error,
-             result.feed_ts if result else None, size,
-             result.trips if result else 0, result.unmatched if result else 0))
+        _log_request(db, "polls", route, ts, result, size, error)
+
+
+def _log_request(db, table, route, ts, result, size, error):
+    db.execute(
+        f"INSERT INTO {table} (ts, route, ok, error, feed_ts, bytes, trips, unmatched) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        (int(ts), route, int(error is None), error,
+         result.feed_ts if result else None, size,
+         result.trips if result else 0, result.unmatched if result else 0))
+
+
+def save_locations(db, route, ts, result=None, size=0, error=None):
+    """Save one request, and work out again when each bus in it left its stops."""
+    with db:
+        if result:
+            db.executemany("INSERT OR IGNORE INTO locations VALUES (?,?,?,?,?,?,?,?,?,?)",
+                           [(route, *row) for row in result.rows])
+            for day, trip in {row[:2] for row in result.rows}:
+                _keep_stops(db, route, day, trip)
+                _update_departures(db, route, day, trip)
+        _log_request(db, "location_polls", route, ts, result, size, error)
+
+
+def _keep_stops(db, route, day, trip):
+    """Copy the trip's timetable the first time it is seen: the next one replaces it."""
+    if db.execute("SELECT 1 FROM trip_stops WHERE route = ? AND service_date = ? "
+                  "AND trip_id = ? LIMIT 1", (route, day, trip)).fetchone():
+        return
+    midnight = timetable.to_timestamp(timetable.date.fromisoformat(day), 0)
+    db.execute(
+        """INSERT INTO trip_stops
+           SELECT ?, ?, trip_id, stop_sequence, stop_id, ? + arrive, ? + depart, lat, lon
+           FROM sched_stops LEFT JOIN stop_points USING (stop_id) WHERE trip_id = ?""",
+        (route, day, midnight, midnight, trip))
+
+
+def load_journey(db, route, day, trip):
+    """(stops, [(ts, lat, lon)]) for `tracking`. If two buses reported the same trip, only
+    the one seen most is used: mixed together they would seem to jump about."""
+    key = (route, day, trip)
+    stops = [tracking.Stop(*row) for row in db.execute(
+        "SELECT stop_sequence, arrive_ts, depart_ts, lat, lon FROM trip_stops "
+        "WHERE route = ? AND service_date = ? AND trip_id = ? ORDER BY stop_sequence", key)]
+    buses = {}
+    for vehicle, *point in db.execute(
+            "SELECT vehicle, ts, lat, lon FROM locations "
+            "WHERE route = ? AND service_date = ? AND trip_id = ? ORDER BY vehicle, ts", key):
+        buses.setdefault(vehicle, []).append(tuple(point))
+    return stops, max(buses.values(), key=len, default=[])
+
+
+def _update_departures(db, route, day, trip):
+    stops, points = load_journey(db, route, day, trip)
+    left = tracking.left(stops, points)
+    db.execute("DELETE FROM departures WHERE route = ? AND service_date = ? AND trip_id = ?",
+               (route, day, trip))
+    db.executemany("INSERT INTO departures VALUES (?,?,?,?,?,?)",
+                   [(route, day, trip, stop.sequence, stop.depart, left[stop.sequence])
+                    for stop in stops if stop.sequence in left])

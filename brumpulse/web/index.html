@@ -22,7 +22,7 @@
         <span><i class="dot early"></i>Over 1 min early</span>
         <span><i class="dot on_time"></i>On time</span>
         <span><i class="dot late"></i>6 min or more late</span>
-        <span>Positions are estimated from predicted stop times.</span>
+        <span>Buses are shown where they last reported. Faded ones are estimated.</span>
       </p>
     </div>
     <div class="panel">
@@ -53,7 +53,8 @@
   <section class="pair">
     <div class="panel">
       <h2>How good are TfWM's predictions?</h2>
-      <p class="note">Typical error, and how often it was within 2 minutes.</p>
+      <p class="note">Typical error, and how often it was within 2 minutes.
+        <span id="truth"></span></p>
       <div class="scroll" id="accuracy"></div>
     </div>
     <div class="panel">
@@ -65,7 +66,7 @@
 </main>
 
 <footer>
-  Delays are TfWM's last estimate for each stop, not measured departures.
+  <span id="basis"></span>
   Bus data: Transport for West Midlands. Weather: <a href="https://open-meteo.com/">Open-Meteo.com</a>.
 </footer>
 <div id="tip" role="tooltip" hidden></div>

@@ -35,6 +35,9 @@ def print_accuracy(rows):
         print(f"Not enough data yet: at least {analysis.MIN_HOUR_SAMPLE} finished forecasts "
               "are needed. They build up while collect is running.")
         return
+    print("Judged against " + (
+        "when each bus left the stop, from its locations." if rows[0]["measured"]
+        else "TfWM's own last estimate, which makes them look better than they were."))
     print("How far out each was, and how often it was within 2 minutes:")
     print("Minutes ahead  Forecasts  TfWM forecast    Timetable alone")
     for r in rows:

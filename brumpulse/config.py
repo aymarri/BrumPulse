@@ -3,7 +3,10 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-MIN_POLL_SECONDS = 15  # keeps a full day well under TfWM's 10,000 requests
+MIN_POLL_SECONDS = 15
+# Further apart, and a bus could not be timed at a stop after a single failed request.
+MAX_LOCATION_SECONDS = 60
+MAX_REQUESTS_A_DAY = 9000  # TfWM allows 10,000. This leaves room for the other commands.
 
 
 class ConfigError(Exception):
@@ -16,7 +19,8 @@ class Config:
     app_key: str = field(repr=False)
     route: str = "50"
     agency_id: str = ""
-    poll_seconds: int = 30
+    poll_seconds: int = 60  # between requests for predictions
+    location_seconds: int = 30
     data_dir: Path = Path("data")
     base_url: str = "http://api.tfwm.org.uk"
 
@@ -43,6 +47,16 @@ def read_env_file(path):
     return values
 
 
+def _seconds(values, name, default):
+    try:
+        seconds = int(values.get(name, "").strip() or default)
+    except ValueError:
+        raise ConfigError(f"{name} must be a whole number.") from None
+    if seconds < MIN_POLL_SECONDS:
+        raise ConfigError(f"{name} must be at least {MIN_POLL_SECONDS}.")
+    return seconds
+
+
 def load(root=Path("."), need_key=True):
     values = {**read_env_file(root / ".env"), **os.environ}
     app_id = values.get("TFWM_APP_ID", "").strip()
@@ -52,19 +66,20 @@ def load(root=Path("."), need_key=True):
             "TFWM_APP_ID and TFWM_APP_KEY are missing. Copy .env.example to .env "
             "and fill in both values from the TfWM developer portal."
         )
-    raw_poll = values.get("POLL_SECONDS", "").strip() or "30"
-    try:
-        poll = int(raw_poll)
-    except ValueError:
-        raise ConfigError("POLL_SECONDS must be a whole number.") from None
-    if poll < MIN_POLL_SECONDS:
-        raise ConfigError(f"POLL_SECONDS must be at least {MIN_POLL_SECONDS}.")
+    poll = _seconds(values, "POLL_SECONDS", Config.poll_seconds)
+    locations = _seconds(values, "LOCATION_SECONDS", Config.location_seconds)
+    if locations > MAX_LOCATION_SECONDS:
+        raise ConfigError(f"LOCATION_SECONDS must be at most {MAX_LOCATION_SECONDS}.")
+    if 86400 / poll + 86400 / locations > MAX_REQUESTS_A_DAY:
+        raise ConfigError("POLL_SECONDS and LOCATION_SECONDS together would go over TfWM's "
+                          "limit of 10,000 requests a day. Raise one of them.")
     return Config(
         app_id=app_id,
         app_key=app_key,
         route=values.get("ROUTE", "").strip() or "50",
         agency_id=values.get("AGENCY_ID", "").strip(),
         poll_seconds=poll,
+        location_seconds=locations,
         data_dir=root / (values.get("DATA_DIR", "").strip() or "data"),
         base_url=(values.get("TFWM_BASE_URL", "").strip()
                   or "http://api.tfwm.org.uk").rstrip("/"),
